@@ -8,7 +8,7 @@
 
 ## 安卓版
 
-源码在 `android/`（Kotlin + Compose 界面，检查逻辑复用 `crates/core`，通过 `crates/ffi` 的 UniFFI 绑定调用）。使用说明见 `dist/安卓说明.md`，设计见 `docs/superpowers/specs/2026-11-12-review-monitor-android-design.md`。
+源码在 `android/`（Kotlin + Compose 界面，检查逻辑复用 `crates/core` 和 `crates/adapters`，通过 `crates/ffi` 的 UniFFI 绑定调用）。使用说明见 `dist/安卓说明.md`，设计见 `docs/superpowers/specs/2026-11-12-review-monitor-android-design.md`。
 
 ```bash
 bash android/build-rust.sh              # 编译 Rust 库（需要 Android NDK 和 cargo-ndk）并生成 Kotlin 绑定
@@ -55,7 +55,7 @@ cargo build --release -p review-monitor # 发布版：target\release\review-moni
 |---|---|
 | `config.toml` | 配置（设置页改的就是它） |
 | `config.toml.bad` | 配置文件损坏时的备份，程序会改用默认值并在顶部提示 |
-| `data.db` | SQLite：评价、推送发件箱、运行状态、登录 cookie（用 Windows 的 DPAPI 加密，只有当前用户能解开） |
+| `data.db` | SQLite：评价、推送发件箱、运行状态、登录 cookie（用 Windows 的 DPAPI 加密，只有当前用户能解开）；另有系统消息发件箱、加密保存的企业微信机器人地址 |
 | `webview\` | 内嵌浏览器的数据（网页的登录状态） |
 | `logs\` | 按天滚动的日志，保留 14 天 |
 
@@ -82,48 +82,64 @@ alert_existing_on_first_run = false
 
 [notify]
 enabled = ["toast"]
+
+[notify.wecom]                  # 企业微信群提醒（只有 Windows 版）；机器人地址不在这里，加密存在 data.db
+enabled = false
+mention_mobiles = ["13800000000"]   # 要 @ 的人的手机号；写 "所有人" 就是 @所有人
+template = "【新差评】{平台} {星级}★\n门店：{门店}\n时间：{时间}\n内容：{内容}"
 ```
 
-推送失败会按 1、5、15、15 分钟重试，第 5 次仍失败就放弃并在界面顶部提示。接口连续失败 3 次会提醒一次，同类提醒 6 小时内不重复。
+推送失败会按 1、5、15、15 分钟重试，第 5 次仍失败就放弃并在界面顶部提示。掉线、恢复、接口连续失败这些系统消息也按同样规则重试，企业微信里不 @ 人。接口连续失败 3 次会提醒一次，同类提醒 6 小时内不重复。
 
 ## 代码结构
 
 ```
-crates/core/   业务逻辑（纯 Rust，有单元测试）
-  list_page.rs        解析轮询用的评价列表（parse_error.rs、text.rs 是解析共用的错误和文本清洗）
-  rules.rs            差评判定
-  store.rs            SQLite：评价去重、发件箱
-  schedule.rs         间隔、抖动、退避；time_range.rs 查询时间窗
-  config.rs           配置读写和校验
-  poller.rs           轮询状态机（通过 Transport trait 发请求，可脱离界面和网络测试）
-  call.rs             要发的接口请求，拼成 http_request.rs 的 HttpRequest
-  client.rs           直接请求经营宝接口（Windows、安卓共用）；thread_transport.rs 在后台线程里发
-  credentials.rs      登录 cookie 的保存和更新
-  filter_group.rs     评价页的筛选；feedback_page.rs 解析；stars.rs 按星细筛；reply.rs 回复
-                      （目前只有安卓版有评价页）
-  activation.rs       点通知跳转的 review-monitor:// 链接
-  notify/             推送抽象层和 Windows 通知
-crates/app/    Slint 界面 + wry 内嵌 WebView + 托盘
+crates/core/       rm-core：纯 Rust 核心，只有领域类型、端口、用例和内存实现
+                   （依赖只有 thiserror、chrono、rand、tracing；不碰网络、数据库、操作系统）
+  tests/architecture.rs  架构测试：核心源码不许出现 ureq、rusqlite、windows、serde、toml 等外部 crate
+  src/reviews/       平台、评价、去重键、差评判定（rules.rs）、星级、查询时间窗
+  src/monitoring/    轮询用例 Poller、调度（间隔、抖动、退避）、登录状态、凭据；
+                     端口：评价来源 ReviewSource、评价存储 ReviewStore、密钥保管 SecretStore，各带内存实现；
+                     review_store_contract.rs 是评价存储的契约测试，内存和 SQLite 两个实现各跑一遍
+  src/browsing/      评价页：筛选项、星级细筛、回复字数规则；端口 MerchantConsole（目前只有安卓版有评价页）
+  src/notify/        提醒 Alert、推送渠道端口 Notifier、发件箱分发 Dispatcher、企业微信的消息模板和机器人地址
+  src/config.rs      配置类型和校验；config_store.rs 是配置端口 ConfigStore
+  src/activation.rs  点通知跳转的 review-monitor:// 链接
+crates/adapters/   rm-adapters：端口的实现，外部依赖全在这里
+  src/meituan/       经营宝接口（ureq 直连，Windows、安卓共用）：拼请求、解析 JSON、判断掉线；
+                     MeituanClient 同时是评价来源和评价页
+  src/sqlite_review_store.rs     SQLite：评价去重、发件箱、系统消息发件箱、运行状态
+  src/sqlite_secret_store.rs     登录 cookie、企业微信机器人地址存进 data.db（Windows 用 dpapi.rs 加密）
+  src/toml_config_store.rs       config.toml 的读写
+  src/windows_toast_notifier.rs  Windows 系统通知
+  src/wecom_notifier.rs          企业微信群机器人
+crates/app/        Windows 组合根：main.rs 把端口和实现接起来；Slint 界面 + wry 内嵌 WebView + 托盘
+  channels.rs  按配置造推送渠道（build_dispatcher）
   webview.rs   WebView 只管登录界面和定位评价
   harvest.rs   什么时候把网页里的登录 cookie 交给 poller
-crates/ffi/    core 的 UniFFI 门面，给安卓用
-android/       安卓版界面、前台服务、登录网页
-web/reveal.js  Windows：注入后台页面，上报页面导航、定位评价
-web/login.js   安卓：注入登录页，代填账号密码和短信验证码
+crates/ffi/        安卓组合根：Engine 接线，UniFFI 门面
+android/           安卓版界面、前台服务、登录网页
+web/reveal.js      Windows：注入后台页面，上报页面导航、定位评价
+web/login.js       安卓：注入登录页，代填账号密码和短信验证码
 ```
 
-测试：`cargo test --workspace`。
+依赖只向内指：`app`、`ffi` → `adapters` → `core`。分层遵循 rust-style-kit 的 rust-hexagonal skill。
+
+测试：`cargo test --workspace`；只跑架构测试：`cargo test -p rm-core --test architecture`。
 
 ## 新增推送渠道（手机通知、短信等）
 
-1. 在 `crates/core/src/notify/` 里新建文件，实现 `Notifier`：
+1. 在 `crates/adapters/src/` 里新建文件（如 `sms_notifier.rs`），实现核心的 `Notifier` 端口，并在 `lib.rs` 里 `pub use`：
 
    ```rust
+   use rm_core::notify::{Alert, Notifier, NotifyError};
+
    pub struct SmsNotifier { /* 配置 */ }
    impl Notifier for SmsNotifier {
        fn id(&self) -> &'static str { "sms" }
-       fn send(&self, alert: &Alert) -> anyhow::Result<()> {
+       fn send(&self, alert: &Alert) -> Result<(), NotifyError> {
            // alert.title / alert.body / alert.kind / alert.platform / alert.star
+           // 对方拒收：NotifyError::Rejected { reason }；发不出去：NotifyError::Unreachable { reason }
            Ok(())
        }
    }
@@ -131,8 +147,8 @@ web/login.js   安卓：注入登录页，代填账号密码和短信验证码
 
    `send` 返回 `Err` 时发件箱会自动重试，不用自己写重试。
 
-2. 在 `notify/dispatcher.rs` 的 `Dispatcher::build` 里加一个分支：`"sms" => notifiers.push(Box::new(SmsNotifier { .. }))`。
-3. 在 `config.rs` 的 `KNOWN_NOTIFIERS` 里加上 `"sms"`；如果需要账号、手机号之类的配置，在 `NotifyConfig` 里加字段（带 `#[serde(default)]`，老配置文件才读得进来）。
+2. 在组合根登记：Windows 在 `crates/app/src/channels.rs` 的 `build_dispatcher` 里加一个分支 `"sms" => notifiers.push(Box::new(SmsNotifier { .. }))`；安卓在 `crates/ffi/src/lib.rs` 的 `build_dispatcher`。
+3. 要写进 `notify.enabled` 的渠道，才在 `crates/core/src/config.rs` 的 `KNOWN_NOTIFIERS` 里加上 `"sms"`。旧版读到不认识的渠道 id 会把整份配置退回默认值，所以像企业微信这样自带开关的渠道不进 `notify.enabled`，开关和配置放在自己的 `[notify.xxx]` 段（核心 `config.rs` 加类型和校验，`crates/adapters/src/toml_config_store.rs` 加带 `#[serde(default)]` 的段，老配置文件才读得进来）。账号密码、地址这类要保密的，走 `SecretStore` 加密存，不写进 config.toml。
 4. 设置页（`crates/app/ui/settings.slint` 的「推送渠道」一节，和 `main.rs` 里的 `settings_to_ui` / `settings_from_ui`）加一个开关。
 
 新差评会给每个启用的渠道各建一条发件箱记录，一个渠道失败不影响其他渠道。
