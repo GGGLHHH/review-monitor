@@ -26,7 +26,7 @@ impl Platform {
         }
     }
 
-    /// 与 web/poller.js 中 LIST_URL 的键一致
+    /// 与 web/reveal.js 中 REVEAL_TAB 的键一致
     pub fn js_name(self) -> &'static str {
         match self {
             Platform::Meituan => "meituan",

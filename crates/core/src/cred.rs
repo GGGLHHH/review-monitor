@@ -6,6 +6,9 @@
 //! 安卓的数据目录本身是应用私有的，不另外加密。
 use std::collections::BTreeMap;
 
+/// 经营宝的会话凭据（httpOnly），单独带它就能通过鉴权
+pub const SESSION_COOKIE: &str = "com.sankuai.meishi.fe.kdb-bsid";
+
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Credentials {
     pub cookies: BTreeMap<String, String>,
@@ -26,6 +29,11 @@ impl Credentials {
 
     pub fn is_empty(&self) -> bool {
         self.cookies.is_empty()
+    }
+
+    /// 会话凭据的值，没有为空串。它变了就说明重新登录过（可能换了账号）
+    pub fn session(&self) -> &str {
+        self.cookies.get(SESSION_COOKIE).map_or("", String::as_str)
     }
 
     pub fn header(&self) -> String {
@@ -126,6 +134,8 @@ mod tests {
         assert_eq!(c.cookies["com.sankuai.meishi.fe.kdb-bsid"], "abc=", "值里的 = 要保留");
         assert_eq!(c.header(), "_lxsdk=1; com.sankuai.meishi.fe.kdb-bsid=abc=");
         assert_eq!(c.user_agent, "UA/1");
+        assert_eq!(c.session(), "abc=");
+        assert_eq!(Credentials::from_header("a=1", "").session(), "");
         assert!(Credentials::from_header("", "").is_empty());
     }
 

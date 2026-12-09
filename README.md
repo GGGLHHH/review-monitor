@@ -1,8 +1,8 @@
 # 差评监控（review-monitor）
 
-监控自家门店在美团、大众点评上的新差评，有新差评就弹 Windows 通知。只读，不会替你回复。
+监控自家门店在美团、大众点评上的新差评，有新差评就弹系统通知（Windows、安卓）。监控全程只读；安卓版的评价页可以回复评价，但只在你亲手点「发送」并确认后才发，程序不会自动回复。
 
-数据来源是美团经营宝网页版（`ecom.meituan.com`）的评价页：程序里嵌了一个浏览器，你在里面登录一次，之后程序直接在后台按间隔调用评价列表接口（复用内嵌浏览器的登录 cookie；实测这几个接口不需要页面里的签名参数）。
+数据来源是美团经营宝网页版（`ecom.meituan.com`）的评价页：程序里嵌了一个浏览器，你在里面登录一次，之后程序直接在后台按间隔调用评价列表接口（登录后从内嵌浏览器取一份 cookie 存在本机，Windows 上加密保存；实测这几个接口不需要页面里的签名参数）。
 
 只监控你自己的门店、用你自己的账号；纯本地运行，没有服务器，数据不上传。Windows 版和安卓版各自独立（各自登录、各自检查、各自提醒）。
 
@@ -55,11 +55,11 @@ cargo build --release -p review-monitor # 发布版：target\release\review-moni
 |---|---|
 | `config.toml` | 配置（设置页改的就是它） |
 | `config.toml.bad` | 配置文件损坏时的备份，程序会改用默认值并在顶部提示 |
-| `data.db` | SQLite：评价、推送发件箱、运行状态 |
-| `webview\` | 内嵌浏览器的数据（登录状态） |
+| `data.db` | SQLite：评价、推送发件箱、运行状态、登录 cookie（用 Windows 的 DPAPI 加密，只有当前用户能解开） |
+| `webview\` | 内嵌浏览器的数据（网页的登录状态） |
 | `logs\` | 按天滚动的日志，保留 14 天 |
 
-删掉 `webview\` 等于退出登录；删掉 `data.db` 会重新做一次「首次运行」。
+想退出登录：先退出程序，再把 `webview\` 和 `data.db` 都删掉（两边各存了一份登录状态）。删掉 `data.db` 会清空评价记录，重新做一次「首次运行」。
 
 ## 配置
 
@@ -95,12 +95,18 @@ crates/core/   业务逻辑（纯 Rust，有单元测试）
   store.rs     SQLite：评价去重、发件箱
   schedule.rs  间隔、抖动、退避、查询时间窗
   config.rs    配置读写和校验
-  poller.rs    轮询状态机（通过 Page trait 和页面交互，可脱离界面测试）
+  poller.rs    轮询状态机（通过 Transport trait 发请求，可脱离界面和网络测试）
+  http.rs      直接请求经营宝接口（Windows、安卓共用）
+  cred.rs      登录 cookie 的保存和更新
+  browse.rs    评价页的筛选、解析和回复（目前只有安卓版有这个页面）
   notify/      推送抽象层和 Windows 通知
 crates/app/    Slint 界面 + wry 内嵌 WebView + 托盘
-  direct.rs    直连评价接口（cookie 从 WebView2 的 cookie 库取，免页面签名）
   webview.rs   WebView 只管登录界面和定位评价
-web/poller.js  注入页面的脚本：安卓用；Windows 上只负责上报页面导航和定位评价
+  harvest.rs   什么时候把网页里的登录 cookie 交给 poller
+crates/ffi/    core 的 UniFFI 门面，给安卓用
+android/       安卓版界面、前台服务、登录网页
+web/reveal.js  Windows：注入后台页面，上报页面导航、定位评价
+web/login.js   安卓：注入登录页，代填账号密码和短信验证码
 ```
 
 测试：`cargo test --workspace`。
@@ -130,8 +136,8 @@ web/poller.js  注入页面的脚本：安卓用；Windows 上只负责上报页
 
 ## 不做的事
 
-- 不调用回复、申诉等任何写接口。
-- 不自动登录、不拖滑块、不读取你浏览器里的 Cookie。
+- 不自动回复，不调用申诉等其他写接口。唯一的写操作是安卓评价页里你亲手确认发送的回复。
+- 不自动登录、不拖滑块、不读取你平时用的浏览器里的 Cookie（只用程序自己内嵌浏览器里的）。
 - 只看登录账号名下的门店。
 
 ## 许可

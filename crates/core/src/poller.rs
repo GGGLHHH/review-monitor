@@ -184,8 +184,10 @@ impl Poller {
         if c.user_agent.is_empty() { c.user_agent = self.cred.user_agent.clone(); }
         if c != self.cred {
             tracing::info!("收到登录 cookie {} 个", c.cookies.len());
+            let new_session = c.session() != self.cred.session();
             self.cred = c;
             self.save_credentials();
+            if new_session { self.forget_pois(now); }
         }
         self.cred_at = Some(now);
         if let State::LoginLost { next_probe, probe } = &mut self.state {
@@ -193,6 +195,13 @@ impl Poller {
             *probe = None;
         }
         true
+    }
+
+    /// 重新登录过，可能换了账号：缓存的门店作废，下一轮重新取。
+    /// 正在跑的一轮用的是旧账号，也作废，马上重来
+    fn forget_pois(&mut self, now: Instant) {
+        if let Err(e) = self.store.set_state("pois", "") { tracing::error!("清门店缓存失败: {e:#}"); }
+        if matches!(self.state, State::Running(_)) { self.schedule_next(now, Duration::ZERO); }
     }
 
     fn save_credentials(&self) {
@@ -796,7 +805,7 @@ mod tests {
         assert_eq!(h.p.status.login, Login::In);
         assert!(h.titles().contains(&"差评监控：已恢复".to_string()));
         h.adv(3);
-        assert_eq!(h.net.api(), "mt", "恢复后马上开始新一轮");
+        assert_eq!(h.net.api(), "poi", "恢复后马上开始新一轮（会话变了，先重新取门店）");
         assert!(h.p.status.busy);
     }
 
@@ -896,6 +905,55 @@ mod tests {
         h.lose();
         let titles: Vec<String> = alerts.lock().unwrap().iter().map(|a| a.title.clone()).collect();
         assert_eq!(titles, ["差评监控：需要重新登录"]);
+    }
+
+    const POIS2: &str = r#"{"data":{"data":[{"cityName":"武汉","poiList":[{"poiId":20000002,"poiName":"另一家店"}]}]}}"#;
+    const COOKIE2: &str = "com.sankuai.meishi.fe.kdb-bsid=other; _lxsdk=1";
+
+    fn poi_of(h: &H) -> String {
+        let v: serde_json::Value = serde_json::from_str(&h.net.last().1.body.unwrap()).unwrap();
+        v["poiId"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn new_session_refetches_pois() {
+        // 换账号（会话变了）：缓存的门店可能是上一个账号的，要重新取
+        let mut h = H::new();
+        h.adv(4);
+        h.full_cycle(MT, DP);
+        h.p.logout(h.t, h.ms);
+        h.p.set_credentials(COOKIE2, "UA", h.t);
+        h.adv(1);
+        h.answer(WHO);
+        assert_eq!(h.net.api(), "poi");
+        h.answer(POIS2);
+        assert_eq!(poi_of(&h), "20000002");
+    }
+
+    #[test]
+    fn same_session_keeps_cached_pois() {
+        // 会话没变、只是埋点 cookie 变了：门店缓存照用
+        let mut h = H::new();
+        h.adv(4);
+        h.full_cycle(MT, DP);
+        h.p.set_credentials("com.sankuai.meishi.fe.kdb-bsid=abc; _lxsdk=2", "UA/1", h.t);
+        h.p.check_now(h.t);
+        h.adv(1);
+        assert_eq!(h.net.api(), "mt");
+    }
+
+    #[test]
+    fn new_session_while_running_drops_old_replies() {
+        // 正在用旧账号取门店时换了账号：旧账号的回音不能写进缓存，马上用新账号重来
+        let mut h = H::new();
+        h.adv(4);
+        let (old, _) = h.net.last();
+        h.p.set_credentials(COOKIE2, "UA", h.t);
+        h.feed(reply(&old, POIS));
+        assert!(h.p.cached_pois().is_empty());
+        h.adv(1);
+        assert_eq!(h.net.api(), "poi");
+        assert!(header(&h.net.last().1, "Cookie").unwrap().contains("bsid=other"));
     }
 
     #[test]

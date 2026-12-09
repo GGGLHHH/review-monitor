@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod activation;
-mod direct;
+mod harvest;
 mod paths;
 mod tray;
 mod webview;
@@ -10,6 +10,8 @@ mod webview;
 use chrono::Local;
 use rm_core::activate::{self, Activation};
 use rm_core::config::Config;
+use rm_core::cred::Credentials;
+use rm_core::http::ThreadTransport;
 use rm_core::notify::{fmt_star, Alert, AlertKind, Dispatcher};
 use rm_core::poller::{Login, Poller};
 use rm_core::store::Store;
@@ -26,6 +28,8 @@ const TAB_BACKEND: i32 = 1;
 const LIST_LIMIT: u32 = 300;
 /// 定位评价时，页面没准备好最多重试几次
 const REVEAL_TRIES: u8 = 3;
+/// 需要登录时，隔多久看一眼网页里有没有登录好
+const HARVEST_EVERY: Duration = Duration::from_secs(3);
 
 /// 正在后台页里定位的一条评价
 struct RevealJob {
@@ -255,6 +259,11 @@ fn run() -> anyhow::Result<()> {
         let pending = pending.clone();
         let reveal = reveal.clone();
         let root = dirs.root.clone();
+        let net = ThreadTransport::default();
+        let harvest = RefCell::new(harvest::Harvest::default());
+        let harvest_at: Cell<Option<Instant>> = Cell::new(None);
+        let web_ua = RefCell::new(String::new());
+        let on_backend = Cell::new(false);
         let last_size = Cell::new((0u32, 0u32));
         let last_tip = RefCell::new(String::new());
         main_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
@@ -304,24 +313,43 @@ fn run() -> anyhow::Result<()> {
             if last_size.get() != (s.width, s.height) { last_size.set((s.width, s.height)); h.layout(ui.window()); }
             h.pump();
 
-            let mut pp = p.borrow_mut();
             let msgs: Vec<_> = inbox.borrow_mut().drain(..).collect();
             let now = Instant::now();
+            let mut entered = false;
             for m in &msgs {
                 if m.kind == "reveal" { on_reveal_result(&ui, h, &mut reveal.borrow_mut(), m); continue; }
-                if m.kind == "nav"
-                    && m.login != Some(true)
-                    && m.href.as_deref().is_some_and(|x| x.contains("evaluation/poi"))
+                if m.kind != "nav" { continue; }
+                on_backend.set(m.is_backend_nav());
+                entered |= m.is_backend_nav();
+                if let Some(u) = &m.ua { *web_ua.borrow_mut() = u.clone(); }
+                if m.is_backend_nav()
+                    && m.on_reviews()
                     && let Some(j) = reveal.borrow_mut().as_mut()
                 {
                     j.wait_nav = false; // 评价页载完了，下一拍重发
                 }
-                pp.on_msg(m, h, now, now_ms());
             }
-            pp.tick(h, now, now_ms());
+
+            // 网页里登录好了就把 cookie 交给 Poller（读 cookie 时别借着 p：它会转一圈消息循环）
+            let out = p.borrow().status.login == Login::Out;
+            let due = harvest_at.get().is_none_or(|t| out && now.duration_since(t) >= HARVEST_EVERY);
+            if entered || due {
+                harvest_at.set(Some(now));
+                if let Some(header) = h.cookie_header() {
+                    let web = Credentials::from_header(&header, &web_ua.borrow());
+                    let hand = harvest.borrow_mut().should_hand(&web, p.borrow().credentials(), out, entered);
+                    if hand { p.borrow_mut().set_credentials(&header, &web.user_agent, now); }
+                }
+            }
+
+            let mut pp = p.borrow_mut();
+            for r in net.drain() { pp.on_reply(&r, now, now_ms()); }
+            pp.tick(&net, now, now_ms());
 
             if pp.attention {
                 pp.attention = false;
+                // 网页还停在掉线前的页面：重新载入，没登录会自动跳到登录页。用户正看着就别动它
+                if on_backend.get() && !h.user_visible.get() { h.goto(webview::START_URL); }
                 drop(pp);
                 drop(hb);
                 ui.set_tab(TAB_BACKEND);
@@ -347,7 +375,7 @@ fn run() -> anyhow::Result<()> {
 }
 
 /// 页面回传的定位结果
-fn on_reveal_result(ui: &AppWindow, h: &Host, job: &mut Option<RevealJob>, m: &rm_core::poller::IpcMsg) {
+fn on_reveal_result(ui: &AppWindow, h: &Host, job: &mut Option<RevealJob>, m: &webview::PageMsg) {
     let Some(j) = job.as_mut() else { return };
     let err = m.error.as_deref();
     tracing::info!("定位评价 {}:{} 结果: {}", j.platform.key_prefix(), j.feedback_id, err.unwrap_or("ok"));
@@ -358,8 +386,7 @@ fn on_reveal_result(ui: &AppWindow, h: &Host, job: &mut Option<RevealJob>, m: &r
             j.tries += 1;
             j.sent = false;
             j.wait_nav = true;
-            let on_reviews = m.href.as_deref().is_some_and(|x| x.contains("evaluation/poi"));
-            if !(err == Some("no_rm") && on_reviews) { h.goto(webview::START_URL); }
+            if !(err == Some("no_rm") && m.on_reviews()) { h.goto(webview::START_URL); }
         }
         Some("not_found") => {
             ui.set_backend_hint("当前列表里没找到这条评价（可能被筛选条件挡住，或不在第一页），请在下面手动翻找".into());
