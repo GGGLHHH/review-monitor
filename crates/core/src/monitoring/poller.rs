@@ -4,17 +4,17 @@
 //! 不碰网页：网页只用来登录，登录完宿主把 cookie 交给 [`Poller::set_credentials`]，之后就可以关掉网页。
 //! 掉线判断：列表 / 门店接口明说没登录（401、303）就是掉线；回了别的怪东西，再带着 cookie 问一次
 //! whoami（「我是谁」），答不上来才算登录失效。掉线后只用 whoami 慢慢探测，等用户重新登录。
+use super::credentials::Credentials;
+use super::login::Login;
+use super::review_store::{IngestMode, ReviewStore};
+use super::schedule::{backoff, next_delay};
+use super::store_id::StoreId;
 use crate::call::Call;
 use crate::config::Config;
-use crate::credentials::Credentials;
 use crate::http_reply::{HttpFailure, HttpReply};
 use crate::list_page::ListPage;
-use crate::login::Login;
 use crate::notify::{Alert, AlertKind, Dispatcher};
-use crate::platform::Platform;
-use crate::schedule::{backoff, next_delay};
-use crate::store::{IngestMode, Store};
-use crate::time_range::TimeRange;
+use crate::reviews::{Platform, TimeRange};
 use crate::transport::Transport;
 use chrono::{DateTime, Local, TimeZone};
 use rand::rngs::StdRng;
@@ -55,7 +55,7 @@ enum Step {
     Pois,
     List {
         platform: Platform,
-        poi: String,
+        store: StoreId,
         page: u32,
     },
 }
@@ -98,7 +98,7 @@ enum State {
 
 pub struct Poller {
     config: Config,
-    pub store: Store,
+    pub store: Box<dyn ReviewStore>,
     dispatcher: Dispatcher,
     rng: StdRng,
     state: State,
@@ -117,14 +117,20 @@ pub struct Poller {
 }
 
 /// state 表里存成十进制文本的数字，没有或读不出来返回 None
-fn state_number(store: &Store, key: &str) -> Option<i64> {
+fn state_number(store: &dyn ReviewStore, key: &str) -> Option<i64> {
     let text = store.get_state(key).ok().flatten()?;
     text.parse().ok()
 }
 
 impl Poller {
-    pub fn new(config: Config, store: Store, dispatcher: Dispatcher, now: Instant) -> Self {
-        let last_ok = state_number(&store, "last_success")
+    #[must_use]
+    pub fn new(
+        config: Config,
+        store: Box<dyn ReviewStore>,
+        dispatcher: Dispatcher,
+        now: Instant,
+    ) -> Self {
+        let last_ok = state_number(store.as_ref(), "last_success")
             .and_then(|ms| Local.timestamp_millis_opt(ms).single());
         let credentials = store
             .get_state(CREDENTIALS_KEY)
@@ -158,15 +164,18 @@ impl Poller {
         }
     }
 
+    #[must_use]
     pub fn config(&self) -> &Config {
         &self.config
     }
 
+    #[must_use]
     pub fn has_credentials(&self) -> bool {
         !self.credentials.is_empty()
     }
 
     /// 当前的登录 cookie（评价页自己发查询时拿一份去用）
+    #[must_use]
     pub fn credentials(&self) -> &Credentials {
         &self.credentials
     }
@@ -187,7 +196,7 @@ impl Poller {
             self.credentials = credentials;
             self.save_credentials();
             if new_session {
-                self.forget_pois(now);
+                self.forget_store_ids(now);
             }
         }
         self.credentials_at = Some(now);
@@ -200,8 +209,8 @@ impl Poller {
 
     /// 重新登录过，可能换了账号：缓存的门店作废，下一轮重新取。
     /// 正在跑的一轮用的是旧账号，也作废，马上重来
-    fn forget_pois(&mut self, now: Instant) {
-        if let Err(e) = self.store.set_state("pois", "") {
+    fn forget_store_ids(&mut self, now: Instant) {
+        if let Err(e) = self.store.set_cached_store_ids(&[]) {
             tracing::error!("清门店缓存失败: {e:#}");
         }
         if matches!(self.state, State::Running(_)) {
@@ -209,7 +218,7 @@ impl Poller {
         }
     }
 
-    fn save_credentials(&self) {
+    fn save_credentials(&mut self) {
         let sealed = if self.credentials.is_empty() {
             String::new()
         } else {
@@ -358,7 +367,7 @@ impl Poller {
             Step::Pois => Call::Pois,
             Step::List {
                 platform,
-                poi,
+                store,
                 page,
             } => {
                 let window = match &self.state {
@@ -369,7 +378,7 @@ impl Poller {
                     },
                 };
                 let body = serde_json::json!({
-                    "pageNo": page, "pageSize": PAGE_SIZE, "poiId": poi,
+                    "pageNo": page, "pageSize": PAGE_SIZE, "poiId": store.as_str(),
                     "startTime": window.start_ms, "endTime": window.end_ms,
                     "replyType": "全部", "starType": "全部", "sourceType": "全部", "userType": "全部",
                     "timeType": "全部",
@@ -383,26 +392,21 @@ impl Poller {
     }
 
     /// 上一次取到的门店（评价页查询用第一家）
-    pub fn cached_pois(&self) -> Vec<String> {
-        let cached: Option<Vec<String>> = self
-            .store
-            .get_state("pois")
-            .ok()
-            .flatten()
-            .and_then(|text| serde_json::from_str(&text).ok());
-        cached.unwrap_or_default()
+    #[must_use]
+    pub fn cached_store_ids(&self) -> Vec<StoreId> {
+        self.store.cached_store_ids().unwrap_or_default()
     }
 
-    fn list_steps(&self, pois: &[String]) -> Vec<Step> {
+    fn list_steps(&self, stores: &[StoreId]) -> Vec<Step> {
         let mut steps = Vec::new();
         for platform in Platform::ALL {
             if !self.config.rules.platforms.contains(&platform) {
                 continue;
             }
-            for poi in pois {
+            for store in stores {
                 steps.push(Step::List {
                     platform,
-                    poi: poi.clone(),
+                    store: store.clone(),
                     page: 1,
                 });
             }
@@ -418,7 +422,7 @@ impl Poller {
         }
         let poll = &self.config.poll;
         let window = TimeRange::poll_window(
-            state_number(&self.store, "last_success"),
+            state_number(self.store.as_ref(), "last_success"),
             now_ms,
             poll.overlap_minutes,
             poll.first_run_lookback_hours,
@@ -431,11 +435,11 @@ impl Poller {
         };
         // 不再每轮先问 whoami：列表接口没登录时自己会说（401 / 「您尚未登录」），出了别的怪错再问。每轮少一个请求
         let mut steps = VecDeque::new();
-        let pois = self.cached_pois();
-        if pois.is_empty() {
+        let stores = self.cached_store_ids();
+        if stores.is_empty() {
             steps.push_back(Step::Pois);
         } else {
-            steps.extend(self.list_steps(&pois));
+            steps.extend(self.list_steps(&stores));
         }
         self.state = State::Running(Cycle {
             started_ms: now_ms,
@@ -514,22 +518,21 @@ impl Poller {
                 }
             }
             Step::Pois => {
-                let pois = extract_pois(body);
-                if status != 200 || pois.is_empty() {
+                let stores: Vec<StoreId> =
+                    extract_pois(body).into_iter().map(StoreId::from).collect();
+                if status != 200 || stores.is_empty() {
                     self.step_failed(now, now_ms, reply, "pois", "没取到门店列表".into());
                     return;
                 }
-                let _ = self
-                    .store
-                    .set_state("pois", &serde_json::to_string(&pois).unwrap_or_default());
-                let steps = self.list_steps(&pois);
+                let _ = self.store.set_cached_store_ids(&stores);
+                let steps = self.list_steps(&stores);
                 if let State::Running(cycle) = &mut self.state {
                     cycle.steps.extend(steps);
                 }
             }
             Step::List {
                 platform,
-                poi,
+                store,
                 page,
             } => {
                 if status != 200 {
@@ -581,7 +584,7 @@ impl Poller {
                 {
                     cycle.steps.push_front(Step::List {
                         platform,
-                        poi,
+                        store,
                         page: page + 1,
                     });
                 }
@@ -631,7 +634,7 @@ impl Poller {
         self.status.message = format!("检查失败：{detail}");
         if self.failures >= API_ALERT_AFTER {
             let key = format!("apierr:{kind}");
-            let last_alert_ms = state_number(&self.store, &key).unwrap_or(0);
+            let last_alert_ms = state_number(self.store.as_ref(), &key).unwrap_or(0);
             if now_ms - last_alert_ms >= API_ALERT_DEDUPE_MS {
                 let _ = self.store.set_state(&key, &now_ms.to_string());
                 self.dispatcher.system(&Alert::system(
@@ -743,7 +746,7 @@ impl Poller {
 
     fn flush(&mut self, now: Instant, now_ms: i64) {
         self.last_flush = now;
-        if let Err(e) = self.dispatcher.flush(&mut self.store, now_ms) {
+        if let Err(e) = self.dispatcher.flush(self.store.as_mut(), now_ms) {
             tracing::error!("推送出错: {e:#}");
         }
     }
@@ -818,9 +821,9 @@ mod tests {
     use super::*;
     use crate::http_reply::HttpFailure;
     use crate::http_request::{HttpMethod, HttpRequest};
+    use crate::monitoring::{InMemoryReviewStore, ReviewFilter};
     use crate::notify::Notifier;
     use crate::site::{BASE, REFERER};
-    use crate::store::ReviewFilter;
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
 
@@ -879,8 +882,8 @@ mod tests {
         }
     }
 
-    const MT: &str = include_str!("../tests/fixtures/mt_list.json");
-    const DP: &str = include_str!("../tests/fixtures/dp_list.json");
+    const MT: &str = include_str!("../../tests/fixtures/mt_list.json");
+    const DP: &str = include_str!("../../tests/fixtures/dp_list.json");
     // 实测的 getUserInfo 已登录响应
     const WHO: &str = r#"{"user":{"id":100000001,"login":"demo_sub","bizacctid":100000001,"aclUserID":null,"userId":100000001}}"#;
     const POIS: &str =
@@ -907,11 +910,11 @@ mod tests {
         alerts: Arc<Mutex<Vec<Alert>>>,
     }
     impl Harness {
-        fn with_store(store: Store, alerts: Arc<Mutex<Vec<Alert>>>) -> Harness {
+        fn with_store(store: InMemoryReviewStore, alerts: Arc<Mutex<Vec<Alert>>>) -> Harness {
             let now = Instant::now();
             let dispatcher = Dispatcher::new(vec![Box::new(Recorder(alerts.clone()))]);
             Harness {
-                poller: Poller::new(Config::default(), store, dispatcher, now),
+                poller: Poller::new(Config::default(), Box::new(store), dispatcher, now),
                 net: FakeNet::default(),
                 now,
                 now_ms: 1_794_400_000_000,
@@ -920,10 +923,8 @@ mod tests {
         }
         /// 已经登录过（有 cookie）
         fn new() -> Harness {
-            let mut harness = Harness::with_store(
-                Store::open_in_memory().unwrap(),
-                Arc::new(Mutex::new(vec![])),
-            );
+            let mut harness =
+                Harness::with_store(InMemoryReviewStore::default(), Arc::new(Mutex::new(vec![])));
             assert!(harness.poller.set_credentials(COOKIE, "UA/1", harness.now));
             harness
         }
@@ -1108,10 +1109,8 @@ mod tests {
     #[test]
     fn without_credentials_waits_silently_then_starts() {
         // 新装 / 升级后第一次：没有 cookie → 直接等登录，不发请求、不提醒（哪怕以前成功检查过）
-        let mut harness = Harness::with_store(
-            Store::open_in_memory().unwrap(),
-            Arc::new(Mutex::new(vec![])),
-        );
+        let mut harness =
+            Harness::with_store(InMemoryReviewStore::default(), Arc::new(Mutex::new(vec![])));
         let _ = harness.poller.store.set_state("initialized", "1");
         harness.advance(4);
         assert_eq!(harness.poller.status.login, Login::Out);
@@ -1238,10 +1237,10 @@ mod tests {
     #[test]
     fn login_lost_alert_survives_restart() {
         // 掉线 → 进程被杀 → 重启后 cookie 仍失效：不再重复提醒
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("d.db");
+        // 同一个库的克隆：每次 with_store 相当于重启后重新打开
+        let database = InMemoryReviewStore::default();
         let alerts = Arc::new(Mutex::new(vec![]));
-        let open = || Harness::with_store(Store::open(&database).unwrap(), alerts.clone());
+        let open = || Harness::with_store(database.clone(), alerts.clone());
         let mut harness = open();
         let _ = harness.poller.store.set_state("initialized", "1");
         harness.poller.set_credentials(COOKIE, "UA", harness.now);
@@ -1287,10 +1286,10 @@ mod tests {
     #[test]
     fn manual_logout_is_silent_and_rearms() {
         // 主动退出：丢掉 cookie、不提醒，重启后也不提醒；重新登录不弹「已恢复」；之后真掉线照常提醒
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("d.db");
+        // 同一个库的克隆：每次 with_store 相当于重启后重新打开
+        let database = InMemoryReviewStore::default();
         let alerts = Arc::new(Mutex::new(vec![]));
-        let mut harness = Harness::with_store(Store::open(&database).unwrap(), alerts.clone());
+        let mut harness = Harness::with_store(database.clone(), alerts.clone());
         let _ = harness.poller.store.set_state("initialized", "1");
         harness.poller.set_credentials(COOKIE, "UA", harness.now);
         harness.poller.logout(harness.now, 0);
@@ -1299,7 +1298,7 @@ mod tests {
         harness.advance(30 * 60);
         assert_eq!(harness.net.count(), 0);
         drop(harness);
-        let mut harness = Harness::with_store(Store::open(&database).unwrap(), alerts.clone());
+        let mut harness = Harness::with_store(database, alerts.clone());
         assert!(
             !harness.poller.has_credentials(),
             "退出后库里的 cookie 也清掉了"
@@ -1375,7 +1374,7 @@ mod tests {
         let old = harness.net.last().request_id;
         harness.poller.set_credentials(COOKIE2, "UA", harness.now);
         harness.feed(reply(&old, POIS));
-        assert!(harness.poller.cached_pois().is_empty());
+        assert!(harness.poller.cached_store_ids().is_empty());
         harness.advance(1);
         assert_eq!(harness.net.api(), "poi");
         assert!(
@@ -1400,10 +1399,10 @@ mod tests {
 
     #[test]
     fn set_cookie_in_replies_is_kept() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("d.db");
+        // 同一个库的克隆：每次 with_store 相当于重启后重新打开
+        let database = InMemoryReviewStore::default();
         let alerts = Arc::new(Mutex::new(vec![]));
-        let mut harness = Harness::with_store(Store::open(&database).unwrap(), alerts.clone());
+        let mut harness = Harness::with_store(database.clone(), alerts.clone());
         harness.poller.set_credentials(COOKIE, "UA", harness.now);
         harness.advance(4);
         let request_id = harness.net.last().request_id;
@@ -1417,7 +1416,7 @@ mod tests {
             Some("_lxsdk=2; com.sankuai.meishi.fe.kdb-bsid=abc; fresh=1")
         );
         drop(harness);
-        let harness = Harness::with_store(Store::open(&database).unwrap(), alerts);
+        let harness = Harness::with_store(database, alerts);
         assert!(
             harness.poller.credentials.header().contains("fresh=1"),
             "续发的 cookie 存进了库"

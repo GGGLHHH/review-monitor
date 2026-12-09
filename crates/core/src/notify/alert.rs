@@ -1,7 +1,5 @@
 //! 一条要推送的提醒：新差评，或掉线 / 恢复 / 接口异常这类系统消息。
-use crate::platform::Platform;
-use crate::review::Review;
-use crate::stars::fmt_star;
+use crate::reviews::{Platform, Review, fmt_star};
 use chrono::{DateTime, Local};
 
 /// 正文里评价内容最多显示几个字

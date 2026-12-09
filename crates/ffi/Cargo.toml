@@ -19,6 +19,7 @@ cli = ["uniffi/cli"]
 
 [dependencies]
 rm-core = { path = "../core" }
+rm-adapters = { path = "../adapters" }
 uniffi = "0.32"
 anyhow.workspace = true
 chrono.workspace = true

@@ -874,7 +874,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -4748,6 +4747,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "image",
+ "rm-adapters",
  "rm-core",
  "serde",
  "serde_json",
@@ -4786,13 +4786,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rm-adapters"
+version = "0.1.2"
+dependencies = [
+ "chrono",
+ "rm-core",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "rm-core"
 version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
  "rand",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -4811,6 +4822,7 @@ dependencies = [
  "chrono",
  "libc",
  "paranoid-android",
+ "rm-adapters",
  "rm-core",
  "serde_json",
  "tempfile",

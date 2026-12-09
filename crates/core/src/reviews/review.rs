@@ -1,11 +1,11 @@
 //! 列表接口里的一条评价（已清洗），也是数据库 reviews 表里的一行。
-use crate::platform::Platform;
+use crate::reviews::Platform;
 use chrono::{DateTime, Local};
 
 /// 一条评价（已清洗）
 #[derive(Debug, Clone, PartialEq)]
 pub struct Review {
-    /// 去重键：`mt:<feedbackId>` / `dp:<feedbackId>`，由 [`ReviewKey`](crate::review_key::ReviewKey) 格式化而来。
+    /// 去重键：`mt:<feedbackId>` / `dp:<feedbackId>`，由 [`ReviewKey`](crate::reviews::ReviewKey) 格式化而来。
     /// 存成字符串是因为数据库里存的就是它
     pub key: String,
     pub platform: Platform,

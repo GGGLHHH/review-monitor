@@ -9,14 +9,12 @@ mod webview;
 
 use chrono::Local;
 use paths::Paths;
+use rm_adapters::SqliteReviewStore;
 use rm_core::activation::Activation;
 use rm_core::config::{Config, LoadedConfig};
-use rm_core::credentials::Credentials;
-use rm_core::login::Login;
+use rm_core::monitoring::{Credentials, Login, Poller, ReviewFilter};
 use rm_core::notify::{Alert, AlertKind, Dispatcher, toast_notifier};
-use rm_core::poller::Poller;
-use rm_core::stars::fmt_star;
-use rm_core::store::{ReviewFilter, Store};
+use rm_core::reviews::fmt_star;
 use rm_core::thread_transport::ThreadTransport;
 use rm_core::{Platform, ReviewKey};
 use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, SharedString, VecModel};
@@ -105,7 +103,7 @@ fn run() -> anyhow::Result<()> {
     if let Some(warning) = &config_warning {
         tracing::warn!("{warning}");
     }
-    let store = Store::open(&paths.db)?;
+    let store = Box::new(SqliteReviewStore::open(&paths.db)?);
     let dispatcher = Dispatcher::build(&config.notify.enabled);
     let poller = Rc::new(RefCell::new(Poller::new(
         config.clone(),

@@ -1,0 +1,176 @@
+//! 评价存储端口：评价表（去重）、推送发件箱（重试）、状态键值。
+use super::store_id::StoreId;
+use crate::reviews::{Review, Rules};
+use chrono::{DateTime, Local};
+use std::error::Error;
+use std::str::FromStr;
+
+/// 评价存到哪里。实现：[`InMemoryReviewStore`](super::InMemoryReviewStore)、rm-adapters 的 SQLite 版。
+///
+/// 行为由 [`review_store_contract`](super::review_store_contract) 里的检查约定。
+pub trait ReviewStore: Send {
+    /// 入库；返回本次**新出现**的差评。[`IngestMode::Baseline`] 时只入库、不进发件箱。
+    /// 已存在的评价只刷新「是否已回复」。
+    fn ingest(
+        &mut self,
+        reviews: &[Review],
+        rules: &Rules,
+        notifiers: &[&str],
+        mode: IngestMode,
+        now_ms: i64,
+    ) -> Result<Vec<Review>, StoreError>;
+
+    fn get_review(&self, key: &str) -> Result<Option<Review>, StoreError>;
+
+    /// 最新的评价（按发布时间倒序）
+    fn recent(&self, limit: u32, filter: ReviewFilter) -> Result<Vec<StoredReview>, StoreError>;
+
+    fn unread_bad_count(&self) -> Result<u32, StoreError>;
+
+    fn mark_read(&mut self, key: &str) -> Result<(), StoreError>;
+
+    fn mark_unread(&mut self, key: &str) -> Result<(), StoreError>;
+
+    fn mark_all_read(&mut self) -> Result<(), StoreError>;
+
+    /// 阈值改了以后重新标记差评（不补发通知）
+    fn reclassify(&mut self, rules: &Rules) -> Result<(), StoreError>;
+
+    /// 到时间该发的发件项（按入队顺序）
+    fn due_outbox(&self, now_ms: i64) -> Result<Vec<OutboxItem>, StoreError>;
+
+    fn mark_sent(&mut self, id: i64) -> Result<(), StoreError>;
+
+    /// 记一次失败，按 [`AfterFailure`](crate::notify::AfterFailure) 排下一次或放弃
+    fn mark_failed(&mut self, id: i64, now_ms: i64, error: &str) -> Result<(), StoreError>;
+
+    fn outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError>;
+
+    /// 放弃发送的条数（界面上提示）
+    fn gave_up_count(&self) -> Result<u32, StoreError>;
+
+    /// 上次取到的门店；没有、空串、读不懂都返回空
+    fn cached_store_ids(&self) -> Result<Vec<StoreId>, StoreError>;
+
+    /// 空切片 = 清掉缓存
+    fn set_cached_store_ids(&mut self, ids: &[StoreId]) -> Result<(), StoreError>;
+
+    fn get_state(&self, key: &str) -> Result<Option<String>, StoreError>;
+
+    fn set_state(&mut self, key: &str, value: &str) -> Result<(), StoreError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("评价数据库读写失败")]
+    Backend {
+        #[source]
+        source: Box<dyn Error + Send + Sync>,
+    },
+    #[error("发件项 {id} 不存在")]
+    OutboxItemMissing { id: i64 },
+}
+
+/// 新出现的差评要不要进发件箱
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestMode {
+    /// 进发件箱，稍后推送
+    Alert,
+    /// 只入库、不提醒（首次检查时把已有评价当基线）
+    Baseline,
+}
+
+/// [`ReviewStore::recent`] 取哪些评价
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewFilter {
+    All,
+    BadOnly,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredReview {
+    pub review: Review,
+    pub is_bad: bool,
+    pub read: bool,
+    pub first_seen: DateTime<Local>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutboxItem {
+    pub id: i64,
+    pub review_key: String,
+    pub notifier: String,
+    pub attempts: u32,
+}
+
+/// 发件箱里一项的发送状态
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutboxStatus {
+    pub state: OutboxState,
+    pub attempts: u32,
+    /// 下一次可以发的时间（毫秒）
+    pub next_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxState {
+    /// 等着发（包括失败后等重试）
+    Pending,
+    Sent,
+    /// 失败太多次，放弃了
+    GaveUp,
+}
+
+impl OutboxState {
+    /// 库里存的文本：`pending` / `sent` / `gave_up`
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sent => "sent",
+            Self::GaveUp => "gave_up",
+        }
+    }
+}
+
+impl FromStr for OutboxState {
+    type Err = UnknownOutboxState;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "pending" => Ok(Self::Pending),
+            "sent" => Ok(Self::Sent),
+            "gave_up" => Ok(Self::GaveUp),
+            other => Err(UnknownOutboxState {
+                text: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// 库里的发件状态不是 `pending` / `sent` / `gave_up` 之一
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("不认识的发件状态 {text:?}")]
+pub struct UnknownOutboxState {
+    pub text: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbox_state_text_roundtrip() {
+        for state in [OutboxState::Pending, OutboxState::Sent, OutboxState::GaveUp] {
+            let parsed: OutboxState = state.as_str().parse().unwrap();
+            assert_eq!(parsed, state);
+        }
+        let unknown: Result<OutboxState, _> = "lost".parse();
+        assert_eq!(
+            unknown,
+            Err(UnknownOutboxState {
+                text: "lost".into()
+            })
+        );
+    }
+}

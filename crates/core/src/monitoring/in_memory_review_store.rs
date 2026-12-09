@@ -1,0 +1,337 @@
+//! 评价存储的内存实现。
+use super::review_store::{
+    IngestMode, OutboxItem, OutboxState, OutboxStatus, ReviewFilter, ReviewStore, StoreError,
+    StoredReview,
+};
+use super::store_id::StoreId;
+use crate::notify::AfterFailure;
+use crate::reviews::{Review, Rules};
+use chrono::{Local, TimeZone};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// 内存里的评价存储：没配数据库时可以用它起服务，测试也用它。
+///
+/// 克隆出的句柄共享同一份数据（`Arc`），像同一个库文件被再次打开：测试里用它模拟重启。
+#[derive(Clone, Default)]
+pub struct InMemoryReviewStore {
+    data: Arc<Mutex<Data>>,
+}
+
+#[derive(Default)]
+struct Data {
+    reviews: HashMap<String, StoredReview>,
+    /// 按 id 递增排列
+    outbox: Vec<OutboxRow>,
+    last_outbox_id: i64,
+    state: HashMap<String, String>,
+    store_ids: Vec<StoreId>,
+}
+
+struct OutboxRow {
+    id: i64,
+    review_key: String,
+    notifier: String,
+    state: OutboxState,
+    attempts: u32,
+    next_at_ms: i64,
+}
+
+impl Data {
+    /// 同一条评价、同一个渠道只入队一次（和 SQLite 版的 UNIQUE 约束一致）
+    fn enqueue(&mut self, review_key: &str, notifier: &str, now_ms: i64) {
+        let queued = self
+            .outbox
+            .iter()
+            .any(|row| row.review_key == review_key && row.notifier == notifier);
+        if queued {
+            return;
+        }
+        self.last_outbox_id += 1;
+        self.outbox.push(OutboxRow {
+            id: self.last_outbox_id,
+            review_key: review_key.to_string(),
+            notifier: notifier.to_string(),
+            state: OutboxState::Pending,
+            attempts: 0,
+            next_at_ms: now_ms,
+        });
+    }
+
+    fn outbox_row(&mut self, id: i64) -> Result<&mut OutboxRow, StoreError> {
+        self.outbox
+            .iter_mut()
+            .find(|row| row.id == id)
+            .ok_or(StoreError::OutboxItemMissing { id })
+    }
+
+    fn set_read(&mut self, key: &str, read: bool) {
+        if let Some(stored) = self.reviews.get_mut(key) {
+            stored.read = read;
+        }
+    }
+}
+
+impl InMemoryReviewStore {
+    fn data(&self) -> Result<MutexGuard<'_, Data>, StoreError> {
+        self.data.lock().map_err(|_| StoreError::Backend {
+            source: "内存评价库的锁已中毒（之前有人持锁时 panic 过）".into(),
+        })
+    }
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+impl ReviewStore for InMemoryReviewStore {
+    fn ingest(
+        &mut self,
+        reviews: &[Review],
+        rules: &Rules,
+        notifiers: &[&str],
+        mode: IngestMode,
+        now_ms: i64,
+    ) -> Result<Vec<Review>, StoreError> {
+        let mut data = self.data()?;
+        let mut fresh = Vec::new();
+        for review in reviews {
+            if let Some(stored) = data.reviews.get_mut(&review.key) {
+                stored.review.replied = review.replied;
+                continue;
+            }
+            let is_bad = rules.is_bad(review);
+            data.reviews.insert(
+                review.key.clone(),
+                StoredReview {
+                    review: review.clone(),
+                    is_bad,
+                    read: false,
+                    first_seen: Local
+                        .timestamp_millis_opt(now_ms)
+                        .single()
+                        .unwrap_or_else(Local::now),
+                },
+            );
+            if is_bad {
+                if mode == IngestMode::Alert {
+                    for notifier in notifiers {
+                        data.enqueue(&review.key, notifier, now_ms);
+                    }
+                }
+                fresh.push(review.clone());
+            }
+        }
+        Ok(fresh)
+    }
+
+    fn get_review(&self, key: &str) -> Result<Option<Review>, StoreError> {
+        Ok(self
+            .data()?
+            .reviews
+            .get(key)
+            .map(|stored| stored.review.clone()))
+    }
+
+    fn recent(&self, limit: u32, filter: ReviewFilter) -> Result<Vec<StoredReview>, StoreError> {
+        let data = self.data()?;
+        let mut list: Vec<StoredReview> = data
+            .reviews
+            .values()
+            .filter(|stored| match filter {
+                ReviewFilter::All => true,
+                ReviewFilter::BadOnly => stored.is_bad,
+            })
+            .cloned()
+            .collect();
+        list.sort_by_key(|stored| Reverse(stored.review.add_time));
+        list.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(list)
+    }
+
+    fn unread_bad_count(&self) -> Result<u32, StoreError> {
+        let data = self.data()?;
+        let unread = data
+            .reviews
+            .values()
+            .filter(|stored| stored.is_bad && !stored.read)
+            .count();
+        Ok(count(unread))
+    }
+
+    fn mark_read(&mut self, key: &str) -> Result<(), StoreError> {
+        self.data()?.set_read(key, true);
+        Ok(())
+    }
+
+    fn mark_unread(&mut self, key: &str) -> Result<(), StoreError> {
+        self.data()?.set_read(key, false);
+        Ok(())
+    }
+
+    fn mark_all_read(&mut self) -> Result<(), StoreError> {
+        for stored in self.data()?.reviews.values_mut() {
+            stored.read = true;
+        }
+        Ok(())
+    }
+
+    fn reclassify(&mut self, rules: &Rules) -> Result<(), StoreError> {
+        for stored in self.data()?.reviews.values_mut() {
+            stored.is_bad = rules.is_bad(&stored.review);
+        }
+        Ok(())
+    }
+
+    fn due_outbox(&self, now_ms: i64) -> Result<Vec<OutboxItem>, StoreError> {
+        let data = self.data()?;
+        let due = data
+            .outbox
+            .iter()
+            .filter(|row| row.state == OutboxState::Pending && row.next_at_ms <= now_ms)
+            .map(|row| OutboxItem {
+                id: row.id,
+                review_key: row.review_key.clone(),
+                notifier: row.notifier.clone(),
+                attempts: row.attempts,
+            })
+            .collect();
+        Ok(due)
+    }
+
+    fn mark_sent(&mut self, id: i64) -> Result<(), StoreError> {
+        let mut data = self.data()?;
+        let row = data.outbox_row(id)?;
+        row.state = OutboxState::Sent;
+        row.attempts += 1;
+        Ok(())
+    }
+
+    /// 失败原因只有 SQLite 版存（给人查库用），这里不留
+    fn mark_failed(&mut self, id: i64, now_ms: i64, _error: &str) -> Result<(), StoreError> {
+        let mut data = self.data()?;
+        let row = data.outbox_row(id)?;
+        row.attempts += 1;
+        match AfterFailure::for_attempt(row.attempts, now_ms) {
+            AfterFailure::RetryAt { next_at_ms } => row.next_at_ms = next_at_ms,
+            AfterFailure::GiveUp => row.state = OutboxState::GaveUp,
+        }
+        Ok(())
+    }
+
+    fn outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError> {
+        let mut data = self.data()?;
+        let row = data.outbox_row(id)?;
+        Ok(OutboxStatus {
+            state: row.state,
+            attempts: row.attempts,
+            next_at_ms: row.next_at_ms,
+        })
+    }
+
+    fn gave_up_count(&self) -> Result<u32, StoreError> {
+        let data = self.data()?;
+        let gave_up = data
+            .outbox
+            .iter()
+            .filter(|row| row.state == OutboxState::GaveUp)
+            .count();
+        Ok(count(gave_up))
+    }
+
+    fn cached_store_ids(&self) -> Result<Vec<StoreId>, StoreError> {
+        Ok(self.data()?.store_ids.clone())
+    }
+
+    fn set_cached_store_ids(&mut self, ids: &[StoreId]) -> Result<(), StoreError> {
+        self.data()?.store_ids = ids.to_vec();
+        Ok(())
+    }
+
+    fn get_state(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.data()?.state.get(key).cloned())
+    }
+
+    fn set_state(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.data()?
+            .state
+            .insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitoring::review_store_contract;
+
+    #[test]
+    fn ingest_dedupes_same_key() {
+        review_store_contract::ingest_dedupes_same_key(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn same_id_on_two_platforms_is_distinct() {
+        review_store_contract::same_id_on_two_platforms_is_distinct(
+            &mut InMemoryReviewStore::default(),
+        );
+    }
+
+    #[test]
+    fn read_flags_toggle_and_count() {
+        review_store_contract::read_flags_toggle_and_count(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn baseline_skips_outbox() {
+        review_store_contract::baseline_skips_outbox(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn outbox_retries_then_gives_up() {
+        review_store_contract::outbox_retries_then_gives_up(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn outbox_rows_per_notifier() {
+        review_store_contract::outbox_rows_per_notifier(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn existing_review_refreshes_replied() {
+        review_store_contract::existing_review_refreshes_replied(
+            &mut InMemoryReviewStore::default(),
+        );
+    }
+
+    #[test]
+    fn state_values_overwrite() {
+        review_store_contract::state_values_overwrite(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn reclassify_relabels_without_outbox() {
+        review_store_contract::reclassify_relabels_without_outbox(
+            &mut InMemoryReviewStore::default(),
+        );
+    }
+
+    #[test]
+    fn unknown_outbox_id_is_missing() {
+        review_store_contract::unknown_outbox_id_is_missing(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn cached_store_ids_roundtrip() {
+        review_store_contract::cached_store_ids_roundtrip(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn clones_share_data() {
+        let mut first = InMemoryReviewStore::default();
+        let second = first.clone();
+        first.set_state("k", "v").unwrap();
+        assert_eq!(second.get_state("k").unwrap().as_deref(), Some("v"));
+    }
+}

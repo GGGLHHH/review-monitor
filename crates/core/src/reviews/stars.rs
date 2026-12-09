@@ -1,6 +1,6 @@
 //! 星级：显示格式，以及按「几星」细筛（网页版没有，接口也不认；在网页的星级档位里拉回来后本地再筛）。
 use crate::filter_group::filter_groups;
-use crate::platform::Platform;
+use crate::reviews::Platform;
 
 /// 星级显示：整数不带小数（1★），半星保留一位（2.5★）
 #[must_use]

@@ -4,8 +4,7 @@
 //! 网页里的那份可能更旧，所以不能一直覆盖，只在「真的登录过」时交：
 //! - 需要登录（或还没有 cookie）：网页里有新的会话就交；刚进到经营宝后台页时，同一个会话也再试一次
 //! - 已登录：网页里的会话中途变了（用户在后台页里重新登录、换账号）才交
-use rm_core::credentials::Credentials;
-use rm_core::login::Login;
+use rm_core::monitoring::{Credentials, Login};
 
 /// 这次为什么来看网页里的 cookie
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +57,7 @@ impl Harvest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rm_core::credentials::SESSION_COOKIE;
+    use rm_core::monitoring::SESSION_COOKIE;
 
     fn credentials(session: &str, user_agent: &str) -> Credentials {
         let header = if session.is_empty() {

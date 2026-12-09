@@ -1,6 +1,5 @@
 //! 配置文件 config.toml：默认值、校验、损坏回退、原子保存。
-use crate::platform::Platform;
-use crate::rules::Rules;
+use crate::reviews::{Platform, Rules};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;

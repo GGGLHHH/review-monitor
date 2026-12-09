@@ -3,7 +3,7 @@ use super::alert::Alert;
 use super::notifier::Notifier;
 #[cfg(windows)]
 use super::toast_notifier::ToastNotifier;
-use crate::store::Store;
+use crate::monitoring::{ReviewStore, StoreError};
 
 pub struct Dispatcher {
     notifiers: Vec<Box<dyn Notifier>>,
@@ -48,7 +48,11 @@ impl Dispatcher {
     }
 
     /// 发出所有到期的发件项；某个渠道失败不影响其他渠道
-    pub fn flush(&self, store: &mut Store, now_ms: i64) -> anyhow::Result<FlushReport> {
+    pub fn flush(
+        &self,
+        store: &mut dyn ReviewStore,
+        now_ms: i64,
+    ) -> Result<FlushReport, StoreError> {
         let mut report = FlushReport::default();
         for item in store.due_outbox(now_ms)? {
             let Some(notifier) = self.notifiers.iter().find(|n| n.id() == item.notifier) else {
@@ -86,10 +90,8 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Platform;
-    use crate::review::Review;
-    use crate::rules::Rules;
-    use crate::store::IngestMode;
+    use crate::monitoring::{InMemoryReviewStore, IngestMode};
+    use crate::reviews::{Platform, Review, Rules};
     use chrono::{Local, TimeZone};
     use std::sync::{Arc, Mutex};
 
@@ -143,7 +145,7 @@ mod tests {
                 got: got.clone(),
             }),
         ]);
-        let mut store = Store::open_in_memory().unwrap();
+        let mut store = InMemoryReviewStore::default();
         let rules = Rules {
             meituan_max_star: 3.5,
             dianping_max_star: 3.5,

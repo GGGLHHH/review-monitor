@@ -1,4 +1,4 @@
-//! 轮询节奏：间隔 ± 抖动、失败退避。查询时间窗口见 [`TimeRange::poll_window`](crate::time_range::TimeRange::poll_window)。
+//! 轮询节奏：间隔 ± 抖动、失败退避。查询时间窗口见 [`TimeRange::poll_window`](crate::reviews::TimeRange::poll_window)。
 use rand::Rng;
 use std::time::Duration;
 

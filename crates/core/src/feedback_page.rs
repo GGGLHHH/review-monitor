@@ -1,8 +1,7 @@
 //! 评价页的一页评价：解析列表接口的响应，取出展示要用的全部字段。
 use crate::feedback::{Feedback, ReplyItem};
 use crate::parse_error::ParseError;
-use crate::platform::Platform;
-use crate::review_key::ReviewKey;
+use crate::reviews::{Platform, ReviewKey};
 use crate::text::clean_text;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use serde_json::Value;

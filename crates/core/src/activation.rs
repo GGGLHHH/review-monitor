@@ -2,7 +2,7 @@
 //!
 //! 这个协议任何网页都能触发，所以解析要严格：只认三种动作，评价 id 必须是数字。
 use crate::notify::{Alert, AlertKind};
-use crate::review_key::ReviewKey;
+use crate::reviews::ReviewKey;
 use std::str::FromStr;
 
 pub const SCHEME: &str = "review-monitor";
@@ -94,7 +94,7 @@ impl From<&Alert> for Activation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Platform;
+    use crate::reviews::Platform;
 
     fn parse(text: &str) -> Result<Activation, ForeignLink> {
         text.parse()

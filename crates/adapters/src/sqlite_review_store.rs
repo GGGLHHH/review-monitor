@@ -1,0 +1,540 @@
+//! 评价存储的 SQLite 实现：评价表（去重）+ 推送发件箱（重试）+ 状态键值。
+//!
+//! 表结构和旧版（rm-core 里的 `Store`）一字不差：升级、退回旧版都能直接打开同一个 `data.db`。
+use chrono::{DateTime, Local, TimeZone};
+use rm_core::monitoring::{
+    IngestMode, OutboxItem, OutboxState, OutboxStatus, ReviewFilter, ReviewStore, StoreError,
+    StoreId, StoredReview,
+};
+use rm_core::notify::AfterFailure;
+use rm_core::reviews::Rules;
+use rm_core::{Platform, Review};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::path::Path;
+
+/// state 键：上次取到的门店，JSON 字符串数组；空串表示没有
+const STORE_IDS_KEY: &str = "pois";
+
+pub struct SqliteReviewStore {
+    connection: Connection,
+}
+
+/// rusqlite 的错误装进端口的错误里（孤儿规则不让给 `StoreError` 写 `From<rusqlite::Error>`）
+fn backend(error: rusqlite::Error) -> StoreError {
+    StoreError::Backend {
+        source: Box::new(error),
+    }
+}
+
+impl SqliteReviewStore {
+    /// 打开（没有就新建）库文件，缺的表补上
+    ///
+    /// # Errors
+    ///
+    /// 打不开文件、建表失败。
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::init(Connection::open(path).map_err(backend)?)
+    }
+
+    /// 只在内存里的库（测试用）
+    ///
+    /// # Errors
+    ///
+    /// 建表失败。
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::init(Connection::open_in_memory().map_err(backend)?)
+    }
+
+    fn init(connection: Connection) -> Result<Self, StoreError> {
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS reviews(
+               key TEXT PRIMARY KEY, platform TEXT NOT NULL, feedback_id INTEGER NOT NULL,
+               add_time INTEGER NOT NULL, star REAL NOT NULL, content TEXT NOT NULL,
+               replied INTEGER NOT NULL, source TEXT NOT NULL, poi_name TEXT NOT NULL,
+               user_name TEXT NOT NULL, is_bad INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0,
+               first_seen INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS reviews_time ON reviews(add_time DESC);
+             CREATE TABLE IF NOT EXISTS outbox(
+               id INTEGER PRIMARY KEY AUTOINCREMENT, review_key TEXT NOT NULL, notifier TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+               next_at INTEGER NOT NULL, last_error TEXT,
+               UNIQUE(review_key, notifier));
+             CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+            )
+            .map_err(backend)?;
+        Ok(Self { connection })
+    }
+
+    /// 发件项现在的失败次数；没有这一项返回 [`StoreError::OutboxItemMissing`]
+    fn outbox_attempts(&self, id: i64) -> Result<u32, StoreError> {
+        self.connection
+            .query_row("SELECT attempts FROM outbox WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(backend)?
+            .ok_or(StoreError::OutboxItemMissing { id })
+    }
+}
+
+impl ReviewStore for SqliteReviewStore {
+    fn ingest(
+        &mut self,
+        reviews: &[Review],
+        rules: &Rules,
+        notifiers: &[&str],
+        mode: IngestMode,
+        now_ms: i64,
+    ) -> Result<Vec<Review>, StoreError> {
+        let transaction = self.connection.transaction().map_err(backend)?;
+        let mut fresh = Vec::new();
+        for review in reviews {
+            let bad = rules.is_bad(review);
+            let inserted = transaction.execute(
+                "INSERT OR IGNORE INTO reviews(key,platform,feedback_id,add_time,star,content,replied,source,poi_name,user_name,is_bad,first_seen)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![review.key, review.platform.key_prefix(), review.feedback_id, review.add_time.timestamp_millis(),
+                        review.star, review.content, review.replied, review.source, review.poi_name, review.user_name,
+                        bad, now_ms],
+            ).map_err(backend)?;
+            if inserted == 0 {
+                transaction
+                    .execute(
+                        "UPDATE reviews SET replied=?2 WHERE key=?1",
+                        params![review.key, review.replied],
+                    )
+                    .map_err(backend)?;
+                continue;
+            }
+            if bad {
+                if mode == IngestMode::Alert {
+                    for notifier in notifiers {
+                        transaction
+                            .execute(
+                                "INSERT OR IGNORE INTO outbox(review_key, notifier, next_at) VALUES(?1,?2,?3)",
+                                params![review.key, notifier, now_ms],
+                            )
+                            .map_err(backend)?;
+                    }
+                }
+                fresh.push(review.clone());
+            }
+        }
+        transaction.commit().map_err(backend)?;
+        Ok(fresh)
+    }
+
+    fn get_review(&self, key: &str) -> Result<Option<Review>, StoreError> {
+        let stored = self
+            .connection
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM reviews WHERE key=?1"),
+                [key],
+                row_to_stored,
+            )
+            .optional()
+            .map_err(backend)?;
+        Ok(stored.map(|stored| stored.review))
+    }
+
+    fn recent(&self, limit: u32, filter: ReviewFilter) -> Result<Vec<StoredReview>, StoreError> {
+        let condition = match filter {
+            ReviewFilter::All => "",
+            ReviewFilter::BadOnly => "WHERE is_bad=1",
+        };
+        let sql =
+            format!("SELECT {COLUMNS} FROM reviews {condition} ORDER BY add_time DESC LIMIT ?1");
+        let mut statement = self.connection.prepare(&sql).map_err(backend)?;
+        let rows = statement
+            .query_map([limit], row_to_stored)
+            .map_err(backend)?;
+        let reviews: rusqlite::Result<Vec<StoredReview>> = rows.collect();
+        reviews.map_err(backend)
+    }
+
+    fn unread_bad_count(&self) -> Result<u32, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT COUNT(*) FROM reviews WHERE is_bad=1 AND read=0",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(backend)
+    }
+
+    fn mark_read(&mut self, key: &str) -> Result<(), StoreError> {
+        self.connection
+            .execute("UPDATE reviews SET read=1 WHERE key=?1", [key])
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    fn mark_unread(&mut self, key: &str) -> Result<(), StoreError> {
+        self.connection
+            .execute("UPDATE reviews SET read=0 WHERE key=?1", [key])
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    fn mark_all_read(&mut self) -> Result<(), StoreError> {
+        self.connection
+            .execute("UPDATE reviews SET read=1 WHERE read=0", [])
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    fn reclassify(&mut self, rules: &Rules) -> Result<(), StoreError> {
+        let all = self.recent(u32::MAX, ReviewFilter::All)?;
+        let transaction = self.connection.transaction().map_err(backend)?;
+        for stored in all {
+            transaction
+                .execute(
+                    "UPDATE reviews SET is_bad=?2 WHERE key=?1",
+                    params![stored.review.key, rules.is_bad(&stored.review)],
+                )
+                .map_err(backend)?;
+        }
+        transaction.commit().map_err(backend)
+    }
+
+    fn due_outbox(&self, now_ms: i64) -> Result<Vec<OutboxItem>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, review_key, notifier, attempts FROM outbox WHERE status='pending' AND next_at<=?1 ORDER BY id",
+        ).map_err(backend)?;
+        let rows = statement
+            .query_map([now_ms], |row| {
+                Ok(OutboxItem {
+                    id: row.get(0)?,
+                    review_key: row.get(1)?,
+                    notifier: row.get(2)?,
+                    attempts: row.get(3)?,
+                })
+            })
+            .map_err(backend)?;
+        let items: rusqlite::Result<Vec<OutboxItem>> = rows.collect();
+        items.map_err(backend)
+    }
+
+    fn mark_sent(&mut self, id: i64) -> Result<(), StoreError> {
+        let updated = self
+            .connection
+            .execute(
+                "UPDATE outbox SET status='sent', attempts=attempts+1, last_error=NULL WHERE id=?1",
+                [id],
+            )
+            .map_err(backend)?;
+        if updated == 0 {
+            return Err(StoreError::OutboxItemMissing { id });
+        }
+        Ok(())
+    }
+
+    fn mark_failed(&mut self, id: i64, now_ms: i64, error: &str) -> Result<(), StoreError> {
+        let attempts = self.outbox_attempts(id)? + 1;
+        match AfterFailure::for_attempt(attempts, now_ms) {
+            AfterFailure::GiveUp => self.connection.execute(
+                "UPDATE outbox SET status='gave_up', attempts=?2, last_error=?3 WHERE id=?1",
+                params![id, attempts, error],
+            ),
+            AfterFailure::RetryAt { next_at_ms } => self.connection.execute(
+                "UPDATE outbox SET attempts=?2, next_at=?3, last_error=?4 WHERE id=?1",
+                params![id, attempts, next_at_ms, error],
+            ),
+        }
+        .map_err(backend)?;
+        Ok(())
+    }
+
+    fn outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT status, attempts, next_at FROM outbox WHERE id=?1",
+                [id],
+                |row| {
+                    Ok(OutboxRow {
+                        status: row.get(0)?,
+                        attempts: row.get(1)?,
+                        next_at_ms: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(backend)?
+            .ok_or(StoreError::OutboxItemMissing { id })?;
+        let state: OutboxState = row.status.parse().map_err(|e| StoreError::Backend {
+            source: Box::new(e),
+        })?;
+        Ok(OutboxStatus {
+            state,
+            attempts: row.attempts,
+            next_at_ms: row.next_at_ms,
+        })
+    }
+
+    fn gave_up_count(&self) -> Result<u32, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE status='gave_up'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(backend)
+    }
+
+    fn cached_store_ids(&self) -> Result<Vec<StoreId>, StoreError> {
+        let text = self.get_state(STORE_IDS_KEY)?.unwrap_or_default();
+        let ids: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
+        Ok(ids.into_iter().map(StoreId::from).collect())
+    }
+
+    fn set_cached_store_ids(&mut self, ids: &[StoreId]) -> Result<(), StoreError> {
+        let text = if ids.is_empty() {
+            String::new()
+        } else {
+            let texts: Vec<&str> = ids.iter().map(StoreId::as_str).collect();
+            serde_json::to_string(&texts).unwrap_or_default()
+        };
+        self.set_state(STORE_IDS_KEY, &text)
+    }
+
+    fn get_state(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.connection
+            .query_row("SELECT v FROM state WHERE k=?1", [key], |row| row.get(0))
+            .optional()
+            .map_err(backend)
+    }
+
+    fn set_state(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.connection
+            .execute(
+                "INSERT INTO state(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                [key, value],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+}
+
+/// outbox 表里的一行状态，`status` 还是库里的文本
+struct OutboxRow {
+    status: String,
+    attempts: u32,
+    next_at_ms: i64,
+}
+
+const COLUMNS: &str = "key,platform,feedback_id,add_time,star,content,replied,source,poi_name,user_name,is_bad,read,first_seen";
+
+fn row_to_stored(row: &Row) -> rusqlite::Result<StoredReview> {
+    let time_at = |index: usize| -> rusqlite::Result<DateTime<Local>> {
+        let millis: i64 = row.get(index)?;
+        Ok(Local
+            .timestamp_millis_opt(millis)
+            .single()
+            .unwrap_or_else(Local::now))
+    };
+    let prefix: String = row.get(1)?;
+    Ok(StoredReview {
+        review: Review {
+            key: row.get(0)?,
+            platform: Platform::from_prefix(&prefix).unwrap_or(Platform::Meituan),
+            feedback_id: row.get(2)?,
+            add_time: time_at(3)?,
+            star: row.get(4)?,
+            content: row.get(5)?,
+            replied: row.get(6)?,
+            source: row.get(7)?,
+            poi_name: row.get(8)?,
+            user_name: row.get(9)?,
+        },
+        is_bad: row.get(10)?,
+        read: row.get(11)?,
+        first_seen: time_at(12)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Local, TimeZone};
+    use rm_core::monitoring::{IngestMode, review_store_contract};
+    use rm_core::{Platform, ReviewKey};
+
+    #[test]
+    fn ingest_dedupes_same_key() {
+        review_store_contract::ingest_dedupes_same_key(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn same_id_on_two_platforms_is_distinct() {
+        review_store_contract::same_id_on_two_platforms_is_distinct(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn read_flags_toggle_and_count() {
+        review_store_contract::read_flags_toggle_and_count(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn baseline_skips_outbox() {
+        review_store_contract::baseline_skips_outbox(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn outbox_retries_then_gives_up() {
+        review_store_contract::outbox_retries_then_gives_up(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn outbox_rows_per_notifier() {
+        review_store_contract::outbox_rows_per_notifier(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn existing_review_refreshes_replied() {
+        review_store_contract::existing_review_refreshes_replied(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn state_values_overwrite() {
+        review_store_contract::state_values_overwrite(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn reclassify_relabels_without_outbox() {
+        review_store_contract::reclassify_relabels_without_outbox(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn unknown_outbox_id_is_missing() {
+        review_store_contract::unknown_outbox_id_is_missing(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn cached_store_ids_roundtrip() {
+        review_store_contract::cached_store_ids_roundtrip(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    fn review(platform: Platform, feedback_id: i64, star: f32) -> Review {
+        Review {
+            key: ReviewKey {
+                platform,
+                feedback_id,
+            }
+            .to_string(),
+            platform,
+            feedback_id,
+            add_time: Local
+                .timestamp_millis_opt(1_794_000_000_000 + feedback_id)
+                .unwrap(),
+            star,
+            content: format!("c{feedback_id}"),
+            replied: false,
+            source: String::new(),
+            poi_name: "店".into(),
+            user_name: "u".into(),
+        }
+    }
+    fn rules() -> Rules {
+        Rules {
+            meituan_max_star: 3.5,
+            dianping_max_star: 3.5,
+            platforms: Platform::ALL.to_vec(),
+            only_unreplied: false,
+        }
+    }
+    const NOW: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn outbox_survives_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("d.db");
+        {
+            let mut store = SqliteReviewStore::open(&path).unwrap();
+            store
+                .ingest(
+                    &[review(Platform::Meituan, 1, 1.0)],
+                    &rules(),
+                    &["toast"],
+                    IngestMode::Alert,
+                    NOW,
+                )
+                .unwrap();
+        }
+        let store = SqliteReviewStore::open(&path).unwrap();
+        assert_eq!(store.due_outbox(NOW).unwrap().len(), 1);
+    }
+
+    /// 旧版写下的库：门店缓存、「已提醒掉线」标记、已发送的发件项，新版照读
+    #[test]
+    fn reads_legacy_state_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.db");
+        {
+            // 旧版（rm-core 的 Store）的建表语句
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE IF NOT EXISTS reviews(
+                       key TEXT PRIMARY KEY, platform TEXT NOT NULL, feedback_id INTEGER NOT NULL,
+                       add_time INTEGER NOT NULL, star REAL NOT NULL, content TEXT NOT NULL,
+                       replied INTEGER NOT NULL, source TEXT NOT NULL, poi_name TEXT NOT NULL,
+                       user_name TEXT NOT NULL, is_bad INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0,
+                       first_seen INTEGER NOT NULL);
+                     CREATE INDEX IF NOT EXISTS reviews_time ON reviews(add_time DESC);
+                     CREATE TABLE IF NOT EXISTS outbox(
+                       id INTEGER PRIMARY KEY AUTOINCREMENT, review_key TEXT NOT NULL, notifier TEXT NOT NULL,
+                       status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+                       next_at INTEGER NOT NULL, last_error TEXT,
+                       UNIQUE(review_key, notifier));
+                     CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                     INSERT INTO state(k,v) VALUES('pois','[\"10000001\",\"20000002\"]');
+                     INSERT INTO state(k,v) VALUES('login_lost_notified','');
+                     INSERT INTO outbox(review_key, notifier, status, attempts, next_at)
+                       VALUES('mt:1','toast','sent',1,0);",
+                )
+                .unwrap();
+        }
+        let store = SqliteReviewStore::open(&path).unwrap();
+        assert_eq!(
+            store.cached_store_ids().unwrap(),
+            [
+                StoreId::from("10000001".to_string()),
+                StoreId::from("20000002".to_string())
+            ]
+        );
+        assert!(
+            store.due_outbox(i64::MAX).unwrap().is_empty(),
+            "已发送的不再发"
+        );
+        assert_eq!(
+            store.get_state("login_lost_notified").unwrap().as_deref(),
+            Some("")
+        );
+    }
+}

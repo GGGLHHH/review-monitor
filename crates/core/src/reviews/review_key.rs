@@ -1,5 +1,5 @@
 //! 评价的去重键：`dp:3550718756` = 平台前缀 + 评价 id。
-use crate::platform::Platform;
+use crate::reviews::Platform;
 use std::fmt;
 use std::str::FromStr;
 

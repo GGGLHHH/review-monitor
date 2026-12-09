@@ -1,6 +1,5 @@
 //! 差评判定规则（由配置的 `[rules]` 段得来）。
-use crate::platform::Platform;
-use crate::review::Review;
+use crate::reviews::{Platform, Review};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rules {
@@ -30,7 +29,7 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review_key::ReviewKey;
+    use crate::reviews::ReviewKey;
     use chrono::Local;
 
     /// 一条没回复过的评价

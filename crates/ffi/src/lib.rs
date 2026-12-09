@@ -5,6 +5,7 @@
 //! 登录完把 cookie 交给 [`Engine::set_credentials`]，然后就可以把 WebView 销毁。
 //! 主线程上定时调 `tick()` 驱动轮询。业务逻辑全部在 rm-core 里。
 use chrono::Local;
+use rm_adapters::SqliteReviewStore;
 use rm_core::activation::Activation;
 use rm_core::call::Call;
 use rm_core::client::Client;
@@ -12,11 +13,9 @@ use rm_core::config::{Config, LoadedConfig};
 use rm_core::feedback::Feedback;
 use rm_core::feedback_page::FeedbackPage;
 use rm_core::http_reply::{HttpFailure, HttpReply};
-use rm_core::login::Login;
+use rm_core::monitoring::{Login, Poller};
 use rm_core::notify::{Alert, AlertKind, Dispatcher, Notifier};
-use rm_core::poller::Poller;
-use rm_core::stars::{self, fmt_star};
-use rm_core::store::Store;
+use rm_core::reviews::{self, fmt_star};
 use rm_core::thread_transport::ThreadTransport;
 use rm_core::{Platform, ReviewKey, filter_group, reply, site};
 use std::collections::{BTreeMap, HashMap};
@@ -145,7 +144,7 @@ impl From<Platform> for ReviewPlatform {
 #[uniffi::export]
 #[must_use]
 pub fn review_star_options(platform: ReviewPlatform, band: String) -> Vec<u8> {
-    stars::stars_in_band(platform.into(), &band)
+    reviews::stars_in_band(platform.into(), &band)
 }
 
 /// 该平台网页版上的筛选项（顺序同网页）
@@ -414,7 +413,7 @@ impl Inner {
         if let Some(warning) = &config_warning {
             tracing::warn!("{warning}");
         }
-        let store = Store::open(&directory.join("data.db"))?;
+        let store = Box::new(SqliteReviewStore::open(&directory.join("data.db"))?);
         let dispatcher = build_dispatcher(&config, &host);
         let poller = Poller::new(config, store, dispatcher, mono_now());
         Ok(Self {
@@ -603,7 +602,7 @@ impl Engine {
         stars.dedup();
         stars.retain(|star| (1..=5).contains(star));
         let reply = self.direct("browse", |inner| {
-            let Some(poi) = inner.poller.cached_pois().into_iter().next() else {
+            let Some(store_id) = inner.poller.cached_store_ids().into_iter().next() else {
                 return Err(fail("还没取到门店，等第一次检查完成再试"));
             };
             let mut picked: BTreeMap<String, String> = query.filters.into_iter().collect();
@@ -613,11 +612,11 @@ impl Engine {
                 .unwrap_or_else(|| "全部".into());
             picked.insert(
                 "starType".into(),
-                stars::star_band_for(platform, &band, &stars),
+                reviews::star_band_for(platform, &band, &stars),
             );
             let body = filter_group::list_body(
                 platform,
-                &poi,
+                store_id.as_str(),
                 page,
                 BROWSE_PAGE_SIZE,
                 &picked,
@@ -635,7 +634,7 @@ impl Engine {
             .map_err(|e| fail(&e.to_string()))?;
         let scanned = feedback_page.items.len() as u32;
         let items = feedback_page.items.into_iter().filter(|feedback| {
-            stars.is_empty() || stars.contains(&stars::star_bucket(feedback.star))
+            stars.is_empty() || stars.contains(&reviews::star_bucket(feedback.star))
         });
         Ok(FeedbackPageInfo {
             total: feedback_page.total,

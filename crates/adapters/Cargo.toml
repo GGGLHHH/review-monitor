@@ -1,0 +1,20 @@
+[package]
+name = "rm-adapters"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "rm-core 的适配器：经营宝接口、SQLite、配置文件、加密、Windows 通知、企业微信"
+
+[dependencies]
+rm-core = { path = "../core" }
+rusqlite.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rm-core = { path = "../core", features = ["contract-tests"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

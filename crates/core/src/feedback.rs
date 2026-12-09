@@ -1,5 +1,5 @@
-//! 评价页（浏览）里的一条评价，比轮询用的 [`Review`](crate::review::Review) 多了图片、子评分、回复等展示用的字段。
-use crate::platform::Platform;
+//! 评价页（浏览）里的一条评价，比轮询用的 [`Review`](crate::reviews::Review) 多了图片、子评分、回复等展示用的字段。
+use crate::reviews::Platform;
 
 /// 评价下面的一条回复（商家回复，或用户的追评 / 回复）
 #[derive(Debug, Clone, PartialEq)]

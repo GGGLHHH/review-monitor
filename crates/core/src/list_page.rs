@@ -1,8 +1,6 @@
 //! 轮询用的评价列表：解析 queryMTFeedbackPCNew / queryDPFeedbackPCNew 的响应。字段说明见 docs/接口调研.md。
 use crate::parse_error::ParseError;
-use crate::platform::Platform;
-use crate::review::Review;
-use crate::review_key::ReviewKey;
+use crate::reviews::{Platform, Review, ReviewKey};
 use crate::text::clean_text;
 use chrono::{Local, TimeZone};
 use serde_json::Value;

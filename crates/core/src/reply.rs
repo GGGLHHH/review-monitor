@@ -1,6 +1,5 @@
 //! 回复评价（写操作，公开可见）：请求体和结果判断都照网页版。
-use crate::platform::Platform;
-use crate::review_key::ReviewKey;
+use crate::reviews::{Platform, ReviewKey};
 use serde_json::Value;
 
 /// 网页版回复框的上限
