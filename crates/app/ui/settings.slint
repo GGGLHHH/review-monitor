@@ -1,5 +1,20 @@
-import { Theme, Card, Stepper, Toggle, PillButton } from "widgets.slint";
+import { Theme, Card, Stepper, Toggle, PillButton, MiniButton } from "widgets.slint";
 import { ScrollView, LineEdit, TextEdit } from "std-widgets.slint";
+
+// 微信公众号接收人列表的一行（Rust 那边按配置和拉到的关注者填）
+export struct RecipientRow {
+    open-id: string,
+    // 本机起的名字
+    name: string,
+    // 收不收提醒
+    receiving: bool,
+    // 「关注于 12-09 17:58」；没拉过关注者、微信没给时间就是空
+    followed-at: string,
+    // 这一行「发测试」的结果
+    test-message: string,
+    test-ok: bool,
+    testing: bool,
+}
 
 component Row inherits Rectangle {
     in property <string> label;
@@ -48,6 +63,7 @@ export component SettingsPage inherits Rectangle {
     in-out property <bool> only-unreplied: false;
     in-out property <bool> alert-existing: false;
     in-out property <bool> toast-on: true;
+    in property <bool> show-wecom: false;
     in-out property <bool> wecom-on: false;
     // 新粘贴的机器人地址；空 = 沿用已保存的
     in-out property <string> wecom-webhook;
@@ -60,46 +76,64 @@ export component SettingsPage inherits Rectangle {
     in property <bool> wecom-test-ok: true;
     in property <bool> wecom-testing: false;
     in-out property <bool> wechat-mp-on: false;
-    in-out property <string> wechat-mp-app-id;
-    // 新填的 appsecret；空 = 沿用已保存的
-    in-out property <string> wechat-mp-secret;
-    // 「已设置（…1234）」/「未设置」，当输入框的占位文字
-    in property <string> wechat-mp-secret-hint;
-    in-out property <string> wechat-mp-template-id;
-    // 接收人 openid，一行一个
-    in-out property <string> wechat-mp-open-ids;
-    // 要在测试号页面新建的模板内容（Rust 那边给，只读）
+    // 接收人列表：名字、开关的改动经下面的回调回到 Rust，马上存进配置
+    in property <[RecipientRow]> wechat-mp-recipients;
+    in property <string> wechat-mp-roster-message;
+    in property <bool> wechat-mp-roster-ok: true;
+    in property <bool> wechat-mp-refreshing: false;
+    // 在用哪个消息模板；测试号里没有对得上的时候 missing，界面给出要照抄的模板内容
+    in property <string> wechat-mp-template-message;
+    in property <bool> wechat-mp-template-ok: true;
+    in property <bool> wechat-mp-template-missing: false;
+    in property <bool> wechat-mp-template-refreshing: false;
     in property <string> wechat-mp-template-text;
+    // 申请测试号的网页
+    out property <string> wechat-mp-signup-url: "https://mp.weixin.qq.com/debug/cgi-bin/sandbox?t=sandbox/login";
     in property <string> wechat-mp-test-message;
     in property <bool> wechat-mp-test-ok: true;
     in property <bool> wechat-mp-testing: false;
     in property <string> message;
     in property <bool> message-ok: true;
-    callback save();
-    callback reset();
+    // 任何一项设置改了：马上保存（没有保存按钮）
+    callback changed();
+    changed interval => { root.changed(); }
+    changed jitter => { root.changed(); }
+    changed overlap => { root.changed(); }
+    changed lookback => { root.changed(); }
+    changed max-pages => { root.changed(); }
+    changed mt-star => { root.changed(); }
+    changed dp-star => { root.changed(); }
+    changed mt-on => { root.changed(); }
+    changed dp-on => { root.changed(); }
+    changed only-unreplied => { root.changed(); }
+    changed alert-existing => { root.changed(); }
+    changed toast-on => { root.changed(); }
+    changed wecom-on => { root.changed(); }
+    changed wecom-mobiles => { root.changed(); }
+    changed wecom-template => { root.changed(); }
+    changed wechat-mp-on => { root.changed(); }
     callback wecom-test();
     callback wechat-mp-test();
+    callback wechat-mp-refresh();
+    callback wechat-mp-refresh-template();
+    // 用系统浏览器打开网址
+    callback open-link(string);
+    callback wechat-mp-recipient-name(int, string);
+    callback wechat-mp-recipient-receiving(int, bool);
+    callback wechat-mp-recipient-test(int);
+
+    // 点设置页的空白处时把焦点挪到这里，正在编辑的输入框随之失焦
+    focus-sink := FocusScope { width: 0px; height: 0px; }
+
+    // 垫在整页最底下：点在空白处、文字上（上面没有控件接住的点击）才轮到它
+    TouchArea {
+        clicked => { focus-sink.focus(); }
+        scroll-event(event) => { return reject; }
+    }
 
     ScrollView {
         VerticalLayout {
             padding: 28px; spacing: 22px;
-            HorizontalLayout {
-                spacing: 12px;
-                VerticalLayout {
-                    horizontal-stretch: 1; spacing: 4px;
-                    Text { text: "设置"; color: Theme.text; font-size: 22px; font-weight: 700; }
-                    Text { text: "保存后从下一轮检查开始生效"; color: Theme.faint; font-size: 12px; }
-                }
-                PillButton { text: "恢复默认"; clicked => { root.reset(); } }
-                PillButton { text: "保存"; primary: true; clicked => { root.save(); } }
-            }
-            if root.message != "": Rectangle {
-                border-radius: 8px; height: msg.preferred-height + 18px;
-                background: (root.message-ok ? Theme.good : Theme.bad).with-alpha(0.14);
-                msg := Text { x: 14px; width: parent.width - 28px; text: root.message; wrap: word-wrap; font-size: 13px;
-                              color: root.message-ok ? Theme.good : Theme.bad; vertical-alignment: center; }
-            }
-
             Section {
                 title: "差评判定";
                 Row { label: "美团差评阈值"; hint: "评分 ≤ 该值即算差评（美团默认「中差评」为 ≤3.5）";
@@ -132,7 +166,8 @@ export component SettingsPage inherits Rectangle {
                 Row { label: "Windows 系统通知"; hint: "电脑右下角弹窗"; Toggle { checked <=> root.toast-on; } }
             }
 
-            Section {
+            // 企业微信群一节先不显示（现在用微信公众号）；配置和渠道照旧，改回 true 就出来
+            if root.show-wecom: Section {
                 title: "企业微信群";
                 Row { label: "企业微信群提醒"; hint: "新差评发到群里并 @ 下面的人；掉线、恢复、接口连续失败也发到群里（不 @ 人）";
                       Toggle { checked <=> root.wecom-on; } }
@@ -165,45 +200,111 @@ export component SettingsPage inherits Rectangle {
 
             Section {
                 title: "微信公众号（测试号）";
-                Row { label: "微信公众号提醒"; hint: "每个接收人在微信里单独收到一条消息；新差评、掉线、恢复、接口连续失败都发。只在常开的那台电脑上开";
+                Row { label: "微信公众号提醒"; hint: "";
                       Toggle { checked <=> root.wechat-mp-on; } }
                 Field {
-                    label: "appID";
-                    hint: "测试号页面「测试号信息」里的 appID（wx 开头）";
-                    LineEdit { text <=> root.wechat-mp-app-id; }
+                    label: "测试号网址";
+                    HorizontalLayout {
+                        spacing: 12px;
+                        signup-box := LineEdit { text: root.wechat-mp-signup-url; read-only: true; horizontal-stretch: 1; }
+                        PillButton { text: "打开"; clicked => { root.open-link(root.wechat-mp-signup-url); } }
+                        PillButton {
+                            text: signup-copied.visible ? "已复制" : "复制";
+                            clicked => { signup-box.select-all(); signup-box.copy(); signup-box.clear-selection(); signup-copied.visible = true; }
+                        }
+                        signup-copied := Rectangle { visible: false; width: 0; }
+                    }
                 }
                 Field {
-                    label: "appsecret";
-                    hint: "同一处的 appsecret，当密码保管。保存后只显示末 4 位，要改就整段重新填";
-                    // appsecret 能换到发消息的凭据：输入时不显示明文
-                    LineEdit { text <=> root.wechat-mp-secret; placeholder-text: root.wechat-mp-secret-hint; input-type: password; }
-                }
-                Field {
-                    label: "模板 ID";
-                    hint: "测试号页面「模板消息接口」里新增下面这个模板后得到的模板 ID";
-                    LineEdit { text <=> root.wechat-mp-template-id; }
-                }
-                Field {
-                    label: "接收人 openid";
-                    hint: "一行一个；在测试号页面的用户列表里复制（对方先扫测试号二维码关注）";
-                    TextEdit { text <=> root.wechat-mp-open-ids; height: 72px; }
-                }
-                Field {
-                    label: "模板内容";
-                    hint: "新增测试模板时，模板内容照抄这一段";
-                    template-box := TextEdit { text: root.wechat-mp-template-text; read-only: true; height: 130px; }
+                    label: "消息模板";
                     HorizontalLayout {
                         alignment: start; spacing: 12px;
                         PillButton {
-                            text: "复制模板内容";
-                            clicked => { template-box.select-all(); template-box.copy(); template-box.clear-selection(); copied.visible = true; }
+                            text: root.wechat-mp-template-refreshing ? "正在刷新…" : "刷新";
+                            enabled: !root.wechat-mp-template-refreshing;
+                            clicked => { root.wechat-mp-refresh-template(); }
                         }
-                        copied := Text { text: "已复制"; visible: false; color: Theme.good; font-size: 13px; vertical-alignment: center; }
+                        Text {
+                            vertical-alignment: center; wrap: word-wrap; font-size: 13px;
+                            text: root.wechat-mp-template-message;
+                            color: root.wechat-mp-template-ok ? Theme.good : Theme.bad;
+                        }
+                    }
+                    if root.wechat-mp-template-missing: HorizontalLayout {
+                        spacing: 12px;
+                        template-box := TextEdit { text: root.wechat-mp-template-text; read-only: true; height: 130px; horizontal-stretch: 1; }
+                        VerticalLayout {
+                            alignment: start;
+                            PillButton {
+                                text: template-copied.visible ? "已复制" : "复制";
+                                clicked => { template-box.select-all(); template-box.copy(); template-box.clear-selection(); template-copied.visible = true; }
+                            }
+                            template-copied := Rectangle { visible: false; width: 0; height: 0; }
+                        }
+                    }
+                }
+                Field {
+                    label: "接收人";
+                    HorizontalLayout {
+                        alignment: start; spacing: 12px;
+                        PillButton {
+                            text: root.wechat-mp-refreshing ? "正在刷新…" : "刷新关注者";
+                            enabled: !root.wechat-mp-refreshing;
+                            clicked => { root.wechat-mp-refresh(); }
+                        }
+                        Text {
+                            vertical-alignment: center; wrap: word-wrap; font-size: 13px;
+                            text: root.wechat-mp-roster-message;
+                            color: root.wechat-mp-roster-ok ? Theme.good : Theme.bad;
+                        }
+                    }
+                }
+                if root.wechat-mp-recipients.length == 0: HorizontalLayout {
+                    padding-left: 18px; padding-right: 18px; padding-bottom: 6px;
+                    Text {
+                        text: "还没有接收人，点「刷新关注者」";
+                        color: Theme.faint; font-size: 12px; wrap: word-wrap;
+                    }
+                }
+                for recipient[index] in root.wechat-mp-recipients: HorizontalLayout {
+                    padding-left: 18px; padding-right: 18px; padding-top: 6px; padding-bottom: 6px; spacing: 12px;
+                    LineEdit {
+                        width: 170px;
+                        text: recipient.name;
+                        placeholder-text: "起个名字，如 店长";
+                        edited(name) => { root.wechat-mp-recipient-name(index, name); }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; alignment: center; spacing: 2px;
+                        Text { text: recipient.open-id; color: Theme.faint; font-size: 11px; }
+                        if recipient.followed-at != "": Text { text: recipient.followed-at; color: Theme.faint; font-size: 11px; }
+                        if recipient.test-message != "": Text {
+                            text: recipient.test-message; wrap: word-wrap; font-size: 11px;
+                            color: recipient.test-ok ? Theme.good : Theme.bad;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "接收提醒"; color: Theme.sub; font-size: 12px; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle {
+                            checked: recipient.receiving;
+                            toggled(receiving) => { root.wechat-mp-recipient-receiving(index, receiving); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        MiniButton {
+                            text: recipient.testing ? "发送中…" : "发测试";
+                            clicked => { if !recipient.testing { root.wechat-mp-recipient-test(index); } }
+                        }
                     }
                 }
                 HorizontalLayout {
                     padding-left: 18px; padding-right: 18px; padding-top: 6px; padding-bottom: 14px; spacing: 12px;
-                    PillButton { text: "发一条测试消息"; enabled: !root.wechat-mp-testing; clicked => { root.wechat-mp-test(); } }
+                    PillButton { text: "给所有接收提醒的人发测试"; enabled: !root.wechat-mp-testing; clicked => { root.wechat-mp-test(); } }
                     Text {
                         horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; font-size: 13px;
                         text: root.wechat-mp-test-message;

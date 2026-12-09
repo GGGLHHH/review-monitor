@@ -230,8 +230,10 @@ impl Poller {
         }
     }
 
-    /// 应用新配置（已校验）。阈值变化会重新标记列表；下一轮按新间隔排期。
+    /// 应用新配置（已校验）。阈值变化会重新标记列表；检查频率变了才按新间隔重新排下一轮
+    /// （设置页改动马上存，别的设置改了不该把下一轮往后推）。
     pub fn set_config(&mut self, config: Config, dispatcher: Dispatcher, now: Instant) {
+        let reschedule = config.poll != self.config.poll;
         if config.rules() != self.config.rules() {
             if let Err(e) = self.store.reclassify(&config.rules()) {
                 tracing::warn!("重新标记失败: {}", diagnostics::error_chain(&e));
@@ -240,6 +242,9 @@ impl Poller {
         }
         self.config = config;
         self.dispatcher = dispatcher;
+        if !reschedule {
+            return;
+        }
         if let State::Idle { next } = &mut self.state {
             *next = now
                 + next_delay(
@@ -965,6 +970,28 @@ mod tests {
             dispatcher,
             now,
         )
+    }
+
+    #[test]
+    fn set_config_reschedules_only_when_poll_changes() {
+        let alerts = Arc::default();
+        let now = Instant::now();
+        let mut poller = open_poller(
+            &InMemoryReviewStore::default(),
+            &InMemorySecretStore::default(),
+            &alerts,
+            now,
+        );
+        let next = poller.status.next_at;
+        let mut config = Config::default();
+        config.notify.enabled = vec![];
+        let later = now + Duration::from_secs(60);
+        poller.set_config(config.clone(), Dispatcher::new(vec![]), later);
+        assert_eq!(poller.status.next_at, next, "频率没变：不往后推");
+        assert_eq!(poller.config().notify.enabled, Vec::<String>::new());
+        config.poll.interval_minutes = 30;
+        poller.set_config(config, Dispatcher::new(vec![]), later);
+        assert_ne!(poller.status.next_at, next, "频率变了：按新间隔重排");
     }
 
     #[test]

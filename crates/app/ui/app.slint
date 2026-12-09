@@ -1,5 +1,5 @@
 import { Theme, PillButton, NavItem, Toggle, Card, Tag, MiniButton } from "widgets.slint";
-import { SettingsPage } from "settings.slint";
+import { SettingsPage, RecipientRow } from "settings.slint";
 import { ListView } from "std-widgets.slint";
 
 export struct ReviewRow {
@@ -26,6 +26,7 @@ component ReviewCard inherits Rectangle {
     in property <ReviewRow> item;
     callback open();
     callback read();
+    callback push();
     height: body.preferred-height + 30px;
     border-radius: Theme.radius;
     background: ta.has-hover ? Theme.card-hover : Theme.card;
@@ -45,6 +46,8 @@ component ReviewCard inherits Rectangle {
             Rectangle { horizontal-stretch: 1; }
             if root.item.bad: Tag { text: root.item.read ? "已读" : "未读"; tint: root.item.read ? Theme.faint : Theme.bad; }
             Tag { text: root.item.replied ? "已回复" : "未回复"; tint: root.item.replied ? Theme.good : Theme.warn; }
+            VerticalLayout { alignment: center;
+                MiniButton { text: "推送微信"; clicked => { root.push(); } } }
             if root.item.bad: VerticalLayout { alignment: center;
                 MiniButton { text: root.item.read ? "标为未读" : "标为已读"; clicked => { root.read(); } } }
         }
@@ -101,11 +104,14 @@ export component AppWindow inherits Window {
     in property <bool> wecom-test-ok <=> settings.wecom-test-ok;
     in property <bool> wecom-testing <=> settings.wecom-testing;
     in-out property <bool> s-wechat-mp-on <=> settings.wechat-mp-on;
-    in-out property <string> s-wechat-mp-app-id <=> settings.wechat-mp-app-id;
-    in-out property <string> s-wechat-mp-secret <=> settings.wechat-mp-secret;
-    in property <string> s-wechat-mp-secret-hint <=> settings.wechat-mp-secret-hint;
-    in-out property <string> s-wechat-mp-template-id <=> settings.wechat-mp-template-id;
-    in-out property <string> s-wechat-mp-open-ids <=> settings.wechat-mp-open-ids;
+    in property <[RecipientRow]> s-wechat-mp-recipients <=> settings.wechat-mp-recipients;
+    in property <string> wechat-mp-roster-message <=> settings.wechat-mp-roster-message;
+    in property <bool> wechat-mp-roster-ok <=> settings.wechat-mp-roster-ok;
+    in property <bool> wechat-mp-refreshing <=> settings.wechat-mp-refreshing;
+    in property <string> wechat-mp-template-message <=> settings.wechat-mp-template-message;
+    in property <bool> wechat-mp-template-ok <=> settings.wechat-mp-template-ok;
+    in property <bool> wechat-mp-template-missing <=> settings.wechat-mp-template-missing;
+    in property <bool> wechat-mp-template-refreshing <=> settings.wechat-mp-template-refreshing;
     in property <string> wechat-mp-template-text <=> settings.wechat-mp-template-text;
     in property <string> wechat-mp-test-message <=> settings.wechat-mp-test-message;
     in property <bool> wechat-mp-test-ok <=> settings.wechat-mp-test-ok;
@@ -118,12 +124,21 @@ export component AppWindow inherits Window {
     callback mark-read(string);
     callback mark-unread(string);
     callback mark-all-read();
+    // 把一条评价推送给微信公众号里收提醒的人；结果显示在列表上方
+    callback push-review(string);
+    in property <string> push-message;
+    in property <bool> push-ok: true;
     callback tab-changed(int);
     callback filter-changed(bool);
     callback save-settings();
-    callback reset-settings();
     callback test-wecom();
     callback test-wechat-mp();
+    callback refresh-wechat-mp-followers();
+    callback refresh-wechat-mp-template();
+    callback rename-wechat-mp-recipient(int, string);
+    callback switch-wechat-mp-recipient(int, bool);
+    callback test-wechat-mp-recipient(int);
+    callback open-link(string);
     callback reload-backend();
 
     HorizontalLayout {
@@ -175,6 +190,12 @@ export component AppWindow inherits Window {
                         Text { text: root.tab == 0 ? "差评列表" : root.tab == 1 ? "后台页面" : "设置";
                                color: Theme.text; font-size: 18px; font-weight: 800; }
                         if root.tab == 1: Text { text: root.backend-hint != "" ? root.backend-hint : "在这里登录（滑块请手动拖）；点差评卡片或通知会跳到对应的评价"; color: root.backend-hint != "" ? Theme.warn : Theme.faint; font-size: 11px; }
+                        // 设置页：平时是提示，保存后是保存结果
+                        if root.tab == 2: Text {
+                            text: root.settings-msg != "" ? root.settings-msg : "改动自动保存";
+                            color: root.settings-msg == "" ? Theme.faint : root.settings-ok ? Theme.good : Theme.bad;
+                            font-size: 11px; overflow: elide;
+                        }
                     }
                     if root.tab == 1: VerticalLayout { alignment: center; PillButton { text: "回到评价页"; clicked => { root.reload-backend(); } } }
                     VerticalLayout { alignment: center;
@@ -196,7 +217,8 @@ export component AppWindow inherits Window {
                     padding-left: 26px; padding-right: 26px; padding-top: 16px; spacing: 12px;
                     HorizontalLayout {
                         spacing: 10px;
-                        Text { text: root.list-summary; color: Theme.sub; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                        Text { text: root.list-summary; color: Theme.sub; font-size: 13px; vertical-alignment: center; }
+                        Text { text: root.push-message; color: root.push-ok ? Theme.good : Theme.bad; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
                         Text { text: "只看差评"; color: Theme.sub; font-size: 13px; vertical-alignment: center; }
                         VerticalLayout { alignment: center;
                             Toggle { checked <=> root.only-bad; toggled(v) => { root.filter-changed(v); } } }
@@ -212,7 +234,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 1;
                         for r in root.rows: VerticalLayout {
                             padding-bottom: 10px;
-                            ReviewCard { item: r; open => { root.open-review(r.key); } read => { if r.read { root.mark-unread(r.key); } else { root.mark-read(r.key); } } }
+                            ReviewCard { item: r; open => { root.open-review(r.key); } read => { if r.read { root.mark-unread(r.key); } else { root.mark-read(r.key); } } push => { root.push-review(r.key); } }
                         }
                     }
                 }
@@ -222,10 +244,15 @@ export component AppWindow inherits Window {
                 }
                 settings := SettingsPage {
                     visible: root.tab == 2;
-                    save => { root.save-settings(); }
-                    reset => { root.reset-settings(); }
                     wecom-test => { root.test-wecom(); }
                     wechat-mp-test => { root.test-wechat-mp(); }
+                    wechat-mp-refresh => { root.refresh-wechat-mp-followers(); }
+                    wechat-mp-refresh-template => { root.refresh-wechat-mp-template(); }
+                    changed => { root.save-settings(); }
+                    wechat-mp-recipient-name(index, name) => { root.rename-wechat-mp-recipient(index, name); }
+                    wechat-mp-recipient-receiving(index, receiving) => { root.switch-wechat-mp-recipient(index, receiving); }
+                    wechat-mp-recipient-test(index) => { root.test-wechat-mp-recipient(index); }
+                    open-link(url) => { root.open-link(url); }
                 }
             }
         }

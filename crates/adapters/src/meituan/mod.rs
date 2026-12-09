@@ -16,4 +16,4 @@ mod site;
 mod text;
 
 pub use meituan_client::MeituanClient;
-pub use site::{BASE, START_URL};
+pub use site::{BASE, REVIEWS_PAGE, START_URL};

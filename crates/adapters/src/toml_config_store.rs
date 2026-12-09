@@ -2,12 +2,16 @@
 //!
 //! 文件里的段名、字段名、取值写法都和旧版（rm-core 里 derive serde 的 `Config`）一样：
 //! 新旧版本可以互相读对方保存的文件。默认值只在核心的 `Config::default()` 写一份。
+//! 例外是微信公众号的接收人：旧写法 `open_ids` 只读不写，读到时迁移成 `[[notify.wechat_mp.recipients]]`；
+//! 只认 `open_ids` 的版本读新文件时，开着微信公众号提醒就会因为「没有接收人」把整份配置判坏。
 use rm_core::Platform;
 use rm_core::config::{
-    Config, LoadedConfig, NotifyConfig, PollConfig, RulesConfig, WeChatMpConfig, WeComConfig,
+    Config, LoadedConfig, NotifyConfig, PollConfig, RulesConfig, WeChatMpConfig, WeChatMpRecipient,
+    WeComConfig,
 };
 use rm_core::config_store::{ConfigError, ConfigStore};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
@@ -83,7 +87,21 @@ struct WeChatMpSection {
     enabled: bool,
     app_id: String,
     template_id: String,
+    /// 旧写法：接收人只有 openid。只读不写；没有 `recipients` 时迁移成收提醒、没起名字的接收人
+    #[serde(skip_serializing)]
     open_ids: Vec<String>,
+    /// 写在最后：toml 的表数组（`[[notify.wechat_mp.recipients]]`）要排在普通字段后面
+    recipients: Vec<RecipientSection>,
+}
+
+/// `[[notify.wechat_mp.recipients]]`：一个接收人。名字、开关没写就是空名字、不收提醒
+#[derive(Serialize, Deserialize)]
+struct RecipientSection {
+    open_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    enabled: bool,
 }
 
 /// 文件里平台的写法：`"meituan"`、`"dianping"`
@@ -239,17 +257,65 @@ impl From<&WeChatMpConfig> for WeChatMpSection {
             enabled: wechat_mp.enabled,
             app_id: wechat_mp.app_id.clone(),
             template_id: wechat_mp.template_id.clone(),
-            open_ids: wechat_mp.open_ids.clone(),
+            open_ids: Vec::new(),
+            recipients: wechat_mp
+                .recipients
+                .iter()
+                .map(RecipientSection::from)
+                .collect(),
         }
     }
 }
 impl From<WeChatMpSection> for WeChatMpConfig {
     fn from(wechat_mp: WeChatMpSection) -> Self {
+        let recipients = if wechat_mp.recipients.is_empty() {
+            recipients_from_open_ids(wechat_mp.open_ids)
+        } else {
+            wechat_mp
+                .recipients
+                .into_iter()
+                .map(WeChatMpRecipient::from)
+                .collect()
+        };
         Self {
             enabled: wechat_mp.enabled,
             app_id: wechat_mp.app_id,
             template_id: wechat_mp.template_id,
-            open_ids: wechat_mp.open_ids,
+            recipients,
+        }
+    }
+}
+
+/// 旧写法 `open_ids` 迁移成接收人：旧配置里的人本来就在收提醒，所以都开着、名字空。
+/// 旧版允许填重（发送时只发一次），新版判重复为错：这里只留第一个，免得整份配置被判坏
+fn recipients_from_open_ids(open_ids: Vec<String>) -> Vec<WeChatMpRecipient> {
+    let mut seen: HashSet<String> = HashSet::new();
+    open_ids
+        .into_iter()
+        .filter(|open_id| seen.insert(open_id.clone()))
+        .map(|open_id| WeChatMpRecipient {
+            open_id,
+            name: String::new(),
+            enabled: true,
+        })
+        .collect()
+}
+
+impl From<&WeChatMpRecipient> for RecipientSection {
+    fn from(recipient: &WeChatMpRecipient) -> Self {
+        Self {
+            open_id: recipient.open_id.clone(),
+            name: recipient.name.clone(),
+            enabled: recipient.enabled,
+        }
+    }
+}
+impl From<RecipientSection> for WeChatMpRecipient {
+    fn from(recipient: RecipientSection) -> Self {
+        Self {
+            open_id: recipient.open_id,
+            name: recipient.name,
+            enabled: recipient.enabled,
         }
     }
 }
@@ -332,7 +398,7 @@ impl ConfigStore for TomlConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rm_core::config::{WeChatMpConfig, WeComConfig};
+    use rm_core::config::{WeChatMpConfig, WeChatMpRecipient, WeComConfig};
 
     #[test]
     fn corrupt_file_falls_back() {
@@ -478,13 +544,24 @@ enabled = ["toast"]
             enabled: true,
             app_id: "wx0123456789abcdef".into(),
             template_id: "ngqIpbwh8bUfcSsECmogfXcV14J0tQlEpBO27izEYtY".into(),
-            open_ids: vec![
-                "o6_bmjrPTlm6_2sgVt7hMZOPfL2M".into(),
-                "o6_bmasdasdsad6_2sgVt7hMZOPfL".into(),
+            recipients: vec![
+                WeChatMpRecipient {
+                    open_id: ALICE.into(),
+                    name: "店长".into(),
+                    enabled: true,
+                },
+                WeChatMpRecipient {
+                    open_id: BOB.into(),
+                    name: String::new(),
+                    enabled: false,
+                },
             ],
         };
         config
     }
+
+    const ALICE: &str = "o6_bmjrPTlm6_2sgVt7hMZOPfL2M";
+    const BOB: &str = "o6_bmasdasdsad6_2sgVt7hMZOPfL";
 
     #[test]
     fn file_without_wechat_mp_section_disables_it() {
@@ -506,12 +583,92 @@ enabled = ["toast"]
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("[notify.wechat_mp]"), "{text}");
         assert!(text.contains("app_id = \"wx0123456789abcdef\""), "{text}");
+        assert!(
+            text.contains("[[notify.wechat_mp.recipients]]"),
+            "接收人一人一段：{text}"
+        );
+        assert!(text.contains("name = \"店长\""), "{text}");
+        assert!(!text.contains("open_ids"), "不再写旧的 open_ids：{text}");
         assert_eq!(
             store.load(),
             LoadedConfig {
                 config,
                 warning: None
             }
+        );
+    }
+
+    /// 旧版的 [notify.wechat_mp]：接收人只有 openid（填重了也算合法）
+    const OLD_WECHAT_MP: &str = r#"
+[notify.wechat_mp]
+enabled = true
+app_id = "wx0123456789abcdef"
+template_id = "template-0001"
+open_ids = ["o6_bmjrPTlm6_2sgVt7hMZOPfL2M", "o6_bmasdasdsad6_2sgVt7hMZOPfL", "o6_bmjrPTlm6_2sgVt7hMZOPfL2M"]
+"#;
+
+    #[test]
+    fn old_open_ids_become_receiving_recipients() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, format!("{OLD_FILE}{OLD_WECHAT_MP}")).unwrap();
+        let store = TomlConfigStore::new(path.clone());
+        let loaded = store.load();
+        assert_eq!(loaded.warning, None);
+        let unnamed = |open_id: &str| WeChatMpRecipient {
+            open_id: open_id.into(),
+            name: String::new(),
+            enabled: true,
+        };
+        let wechat_mp = &loaded.config.notify.wechat_mp;
+        assert!(wechat_mp.enabled);
+        assert_eq!(
+            wechat_mp.recipients,
+            [unnamed(ALICE), unnamed(BOB)],
+            "旧配置里的人本来就在收提醒；重复的只留一个"
+        );
+
+        store.save(&loaded.config).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("open_ids"), "{text}");
+        assert_eq!(store.load(), loaded, "迁移后存一遍，再读还是一样");
+    }
+
+    #[test]
+    fn recipients_win_over_old_open_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let text = format!(
+            "{OLD_WECHAT_MP}\n[[notify.wechat_mp.recipients]]\nopen_id = \"{BOB}\"\nname = \"后厨\"\nenabled = true\n"
+        );
+        fs::write(&path, text).unwrap();
+        let loaded = TomlConfigStore::new(path).load();
+        assert_eq!(loaded.warning, None);
+        assert_eq!(
+            loaded.config.notify.wechat_mp.recipients,
+            [WeChatMpRecipient {
+                open_id: BOB.into(),
+                name: "后厨".into(),
+                enabled: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn recipient_without_name_or_switch_does_not_receive() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let text = format!("[[notify.wechat_mp.recipients]]\nopen_id = \"{ALICE}\"\n");
+        fs::write(&path, text).unwrap();
+        let loaded = TomlConfigStore::new(path).load();
+        assert_eq!(loaded.warning, None);
+        assert_eq!(
+            loaded.config.notify.wechat_mp.recipients,
+            [WeChatMpRecipient {
+                open_id: ALICE.into(),
+                name: String::new(),
+                enabled: false,
+            }]
         );
     }
 

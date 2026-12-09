@@ -87,7 +87,7 @@ pub fn build_channels(config: &Config, secrets: &SavedSecrets) -> Channels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rm_core::config::WeChatMpConfig;
+    use rm_core::config::{WeChatMpConfig, WeChatMpRecipient};
     use rm_core::notify::{WEBHOOK_PREFIX, WeChatMpSecret, WebhookUrl};
 
     fn webhook() -> WebhookUrl {
@@ -119,7 +119,11 @@ mod tests {
             enabled: true,
             app_id: "wx0123456789abcdef".into(),
             template_id: "template-0001".into(),
-            open_ids: vec!["o6_bmjrPTlm6_2sgVt7hMZOPfL2M".into()],
+            recipients: vec![WeChatMpRecipient {
+                open_id: "o6_bmjrPTlm6_2sgVt7hMZOPfL2M".into(),
+                name: String::new(),
+                enabled: true,
+            }],
         };
         config
     }

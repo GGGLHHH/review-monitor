@@ -1,6 +1,7 @@
 //! 配置：各段的字段、默认值、校验。存在哪、什么格式由 [`ConfigStore`](crate::config_store::ConfigStore) 的实现决定。
 use crate::notify::{DEFAULT_TEMPLATE, MessageTemplate};
 use crate::reviews::{Platform, Rules};
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -59,9 +60,23 @@ pub struct WeChatMpConfig {
     pub app_id: String,
     /// 测试号「模板消息接口」里新建的模板的 ID
     pub template_id: String,
-    /// 接收人：关注了测试号的微信用户的 openid
-    pub open_ids: Vec<String>,
+    /// 接收人列表：关注了测试号的人，各自有本机起的名字和「收不收提醒」的开关
+    pub recipients: Vec<WeChatMpRecipient>,
 }
+
+/// 微信公众号的一个接收人（关注了测试号的微信用户）。名字只存本机：微信的接口不给昵称
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeChatMpRecipient {
+    /// 这个人对测试号的 openid
+    pub open_id: String,
+    /// 本机给他起的名字（如「店长」），方便认人；可以空
+    pub name: String,
+    /// 收不收提醒。新关注的人默认不收：免得陌生人扫码关注就收到差评
+    pub enabled: bool,
+}
+
+/// 接收人名字最多几个字（按字符算，去掉首尾空白后）
+pub const RECIPIENT_NAME_MAX_CHARS: usize = 20;
 
 /// appID 的长度（含开头的 `wx`）
 const APP_ID_CHARS: usize = 18;
@@ -71,7 +86,7 @@ const TEMPLATE_ID_MAX_CHARS: usize = 64;
 const OPEN_ID_CHARS: RangeInclusive<usize> = 20..=64;
 
 impl WeChatMpConfig {
-    /// 填了的值不论开没开都查格式；开着时 appID、模板 ID 必填，openid 至少一个（appsecret 不在这里，保存时另查）
+    /// 填了的值不论开没开都查格式；开着时 appID、模板 ID 必填，至少一个人收提醒（appsecret 不在这里，保存时另查）
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         if self.app_id.is_empty() {
@@ -84,30 +99,50 @@ impl WeChatMpConfig {
                 self.app_id
             ));
         }
-        if self.template_id.is_empty() {
-            if self.enabled {
-                errors.push("开启微信公众号提醒前，请先填写模板 ID".into());
-            }
-        } else if !is_template_id(&self.template_id) {
+        // 模板 ID 可以空：发送时从测试号里挑字段对得上的模板
+        if !self.template_id.is_empty() && !is_template_id(&self.template_id) {
             errors.push(format!(
                 "模板 ID「{}」不对：只能有字母、数字、- 和 _，最多 64 位",
                 self.template_id
             ));
         }
-        if self.enabled && self.open_ids.is_empty() {
-            errors.push("开启微信公众号提醒前，请至少填一个接收人 openid".into());
+        if self.enabled && !self.recipients.iter().any(|recipient| recipient.enabled) {
+            errors.push("请至少选一个接收提醒的人".into());
         }
-        let bad_open_ids = self.open_ids.iter().filter(|open_id| !is_open_id(open_id));
-        for open_id in bad_open_ids {
-            errors.push(format!(
-                "接收人 openid「{open_id}」不对：应为 20–64 位字母、数字、- 或 _"
-            ));
+        let mut seen: HashSet<&str> = HashSet::new();
+        for recipient in &self.recipients {
+            let open_id = recipient.open_id.as_str();
+            if !is_open_id(open_id) {
+                errors.push(format!(
+                    "接收人 openid「{open_id}」不对：应为 20–64 位字母、数字、- 或 _"
+                ));
+            } else if !seen.insert(open_id) {
+                errors.push(format!("接收人 openid「{open_id}」重复了"));
+            }
+            let name = recipient.name.trim();
+            if name.chars().count() > RECIPIENT_NAME_MAX_CHARS {
+                errors.push(format!(
+                    "接收人名字「{name}」太长：最多 {RECIPIENT_NAME_MAX_CHARS} 个字"
+                ));
+            }
         }
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors)
         }
+    }
+}
+
+impl WeChatMpConfig {
+    /// 收提醒的人的 openid，按列表里的先后
+    #[must_use]
+    pub fn receiving_open_ids(&self) -> Vec<String> {
+        self.recipients
+            .iter()
+            .filter(|recipient| recipient.enabled)
+            .map(|recipient| recipient.open_id.clone())
+            .collect()
     }
 }
 
@@ -335,12 +370,32 @@ mod tests {
         assert!(config.validate().is_err(), "Config 的校验带上企业微信那段");
     }
 
+    const ALICE: &str = "o6_bmjrPTlm6_2sgVt7hMZOPfL2M";
+    const BOB: &str = "o6_bmasdasdsad6_2sgVt7hMZOPfL";
+
+    /// 收提醒的接收人
+    fn receiving(open_id: &str, name: &str) -> WeChatMpRecipient {
+        WeChatMpRecipient {
+            open_id: open_id.into(),
+            name: name.into(),
+            enabled: true,
+        }
+    }
+
+    /// 不收提醒的接收人
+    fn muted(open_id: &str, name: &str) -> WeChatMpRecipient {
+        WeChatMpRecipient {
+            enabled: false,
+            ..receiving(open_id, name)
+        }
+    }
+
     fn wechat_mp_on() -> WeChatMpConfig {
         WeChatMpConfig {
             enabled: true,
             app_id: "wx0123456789abcdef".into(),
             template_id: "ngqIpbwh8bUfcSsECmogfXcV14J0tQlEpBO27izEYtY".into(),
-            open_ids: vec!["o6_bmjrPTlm6_2sgVt7hMZOPfL2M".into()],
+            recipients: vec![receiving(ALICE, "店长")],
         }
     }
 
@@ -350,7 +405,7 @@ mod tests {
         assert!(!wechat_mp.enabled);
         assert_eq!(wechat_mp.app_id, "");
         assert_eq!(wechat_mp.template_id, "");
-        assert!(wechat_mp.open_ids.is_empty());
+        assert!(wechat_mp.recipients.is_empty());
         assert!(wechat_mp.validate().is_ok(), "关着、什么都没填也合法");
         assert_eq!(Config::default().notify.wechat_mp, wechat_mp);
     }
@@ -359,7 +414,10 @@ mod tests {
     fn wechat_mp_accepts_filled_values() {
         assert!(wechat_mp_on().validate().is_ok());
         let mut wechat_mp = wechat_mp_on();
-        wechat_mp.open_ids = vec!["a".repeat(20), "b-_".repeat(21) + "c"];
+        wechat_mp.recipients = vec![
+            receiving(&"a".repeat(20), ""),
+            muted(&("b-_".repeat(21) + "c"), ""),
+        ];
         assert!(wechat_mp.validate().is_ok(), "openid 20–64 位");
     }
 
@@ -395,7 +453,7 @@ mod tests {
             "o6_bmjrPTlm6_2sgVt7hMZOPfL2Mé".into(),
         ] {
             let mut wechat_mp = wechat_mp_on();
-            wechat_mp.open_ids = vec!["o6_bmjrPTlm6_2sgVt7hMZOPfL2M".into(), bad.clone()];
+            wechat_mp.recipients = vec![receiving(ALICE, ""), receiving(&bad, "")];
             let errors = wechat_mp.validate().unwrap_err();
             assert_eq!(errors.len(), 1, "{bad}");
             assert!(
@@ -412,10 +470,9 @@ mod tests {
             ..WeChatMpConfig::default()
         };
         let errors = wechat_mp.validate().unwrap_err();
-        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(errors.len(), 2, "模板 ID 可以空：{errors:?}");
         assert!(errors.iter().any(|e| e.contains("appID")), "{errors:?}");
-        assert!(errors.iter().any(|e| e.contains("模板 ID")), "{errors:?}");
-        assert!(errors.iter().any(|e| e.contains("openid")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("接收提醒")), "{errors:?}");
         let off = WeChatMpConfig {
             enabled: false,
             ..wechat_mp
@@ -430,6 +487,54 @@ mod tests {
             config.validate().is_err(),
             "Config 的校验带上微信公众号那段"
         );
+    }
+
+    #[test]
+    fn wechat_mp_on_needs_someone_receiving() {
+        let mut wechat_mp = wechat_mp_on();
+        wechat_mp.recipients = vec![muted(ALICE, "店长"), muted(BOB, "")];
+        let errors = wechat_mp.validate().unwrap_err();
+        assert_eq!(errors, ["请至少选一个接收提醒的人"]);
+        wechat_mp.enabled = false;
+        assert!(wechat_mp.validate().is_ok(), "关着可以谁都不收");
+    }
+
+    #[test]
+    fn wechat_mp_rejects_duplicate_open_ids() {
+        let mut wechat_mp = wechat_mp_on();
+        wechat_mp.recipients = vec![
+            receiving(ALICE, "店长"),
+            muted(BOB, ""),
+            muted(ALICE, "老板"),
+        ];
+        let errors = wechat_mp.validate().unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("重复") && errors[0].contains(ALICE),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn wechat_mp_limits_name_to_twenty_chars() {
+        let mut wechat_mp = wechat_mp_on();
+        wechat_mp.recipients = vec![receiving(ALICE, &format!("  {}  ", "店".repeat(20)))];
+        assert!(wechat_mp.validate().is_ok(), "20 个汉字正好，首尾空白不算");
+        wechat_mp.recipients = vec![receiving(ALICE, &"店".repeat(21))];
+        let errors = wechat_mp.validate().unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("名字"), "{errors:?}");
+    }
+
+    #[test]
+    fn receiving_open_ids_are_enabled_recipients_in_order() {
+        let mut wechat_mp = wechat_mp_on();
+        wechat_mp.recipients = vec![
+            receiving(BOB, ""),
+            muted("o6_carol_000000000000000000", ""),
+            receiving(ALICE, "店长"),
+        ];
+        assert_eq!(wechat_mp.receiving_open_ids(), [BOB, ALICE]);
     }
 
     #[test]

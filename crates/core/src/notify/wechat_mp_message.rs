@@ -32,6 +32,10 @@ pub struct WeChatMpMessage {
 }
 
 impl WeChatMpMessage {
+    /// 模板里的字段名，按 [`Self::fields`] 的顺序
+    pub const FIELD_NAMES: [&'static str; 6] =
+        ["title", "platform", "star", "store", "time", "content"];
+
     /// 新差评（有平台的提醒）按评价填；掉线、恢复、接口连续失败、测试消息只有标题和正文，其余填「-」
     #[must_use]
     pub fn from_alert(alert: &Alert) -> Self {
@@ -198,5 +202,12 @@ mod tests {
             );
         }
         assert_eq!(WECHAT_MP_TEMPLATE.matches(".DATA}}").count(), 6);
+    }
+
+    #[test]
+    fn field_names_follow_fields() {
+        let message = WeChatMpMessage::from_alert(&Alert::from_review(&review("菜凉了", "江边店")));
+        let names: Vec<&str> = message.fields().iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, WeChatMpMessage::FIELD_NAMES);
     }
 }

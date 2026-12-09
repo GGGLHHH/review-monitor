@@ -1,9 +1,15 @@
-//! 微信公众号（测试号）模板消息：用 appID + appsecret 换 access_token，再给每个接收人各发一条模板消息。
+//! 微信公众号（测试号）模板消息：用 appID + appsecret 换 access_token，再给每个接收人各发一条模板消息；
+//! 设置页「刷新关注者」也走这里拉关注者列表。
 //!
 //! appsecret、access_token 都是凭据，而且都拼在请求 URL 里：错误文本不拼 URL、不拼 ureq 的报错，
 //! 微信回的 errmsg 里要是带着它们也先抹掉；日志只打 appsecret 的末 4 位。
+use crate::meituan::REVIEWS_PAGE;
+use chrono::{Local, TimeZone};
 use rm_core::config::WeChatMpConfig;
-use rm_core::notify::{Alert, Notifier, NotifyError, WeChatMpMessage, WeChatMpSecret};
+use rm_core::notify::{
+    Alert, AlertKind, Notifier, NotifyError, WeChatMpFollower, WeChatMpMessage, WeChatMpSecret,
+    WeChatMpTemplate,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -15,6 +21,18 @@ use ureq::{Agent, Body};
 const API_BASE: &str = "https://api.weixin.qq.com";
 const TOKEN_PATH: &str = "/cgi-bin/token";
 const SEND_PATH: &str = "/cgi-bin/message/template/send";
+/// 关注者列表（一页最多 1 万个 openid）
+const FOLLOWERS_PATH: &str = "/cgi-bin/user/get";
+/// 一个关注者的信息（要它的关注时间）
+const USER_INFO_PATH: &str = "/cgi-bin/user/info";
+/// 测试号里建好的模板列表
+const TEMPLATES_PATH: &str = "/cgi-bin/template/get_all_private_template";
+/// 微信表示模板 ID 不对（比如模板在测试号里删了）的错误码：重新挑一个再发一次
+const BAD_TEMPLATE_CODE: i64 = 40037;
+/// 测试号里一个字段对得上的模板都没有时给人看的原因
+const NO_TEMPLATE: &str = "测试号里没有字段对得上的模板：请在测试号页面「模板消息接口」里新增模板，内容照抄设置页里的模板内容";
+/// 关注者列表最多翻几页：微信要是一直给同一个 next_openid，也不会转不出来
+const MAX_FOLLOWER_PAGES: usize = 100;
 /// 发送是同步的（主线程上）：网络坏时每个请求最多卡这么久
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// access_token 到期前这么久就换新的
@@ -34,7 +52,9 @@ pub struct WeChatMpNotifier {
     base: String,
     app_id: String,
     secret: WeChatMpSecret,
-    template_id: String,
+    /// 在用的模板 ID：配置里没写、或者被微信说不对了，就从测试号的模板里挑一个字段对得上的
+    template: Mutex<Option<String>>,
+    /// 收提醒的人的 openid（配置里开着「接收提醒」的）
     open_ids: Vec<String>,
     /// 换到的 access_token。发送都在一个线程上，锁只为满足 `Notifier: Sync`
     token: Mutex<Option<CachedToken>>,
@@ -103,6 +123,9 @@ struct TokenReply {
 struct TemplateMessage<'a> {
     touser: &'a str,
     template_id: &'a str,
+    /// 点消息打开的网页；没有就不写这个键（点了不跳转）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'a str>,
     data: BTreeMap<&'static str, FieldValue<'a>>,
 }
 
@@ -120,19 +143,81 @@ struct SendReply {
     errmsg: String,
 }
 
-/// 给一个人发模板消息没成的原因
-enum SendFailure {
+/// 关注者列表的一页。出错时只有 errcode、errmsg；一个都没有时没有 data 字段
+#[derive(Deserialize)]
+struct FollowersPage {
+    #[serde(default)]
+    errcode: i64,
+    #[serde(default)]
+    errmsg: String,
+    /// 关注者总数
+    #[serde(default)]
+    total: usize,
+    #[serde(default)]
+    data: FollowersPageData,
+    /// 下一页从它后面开始；空串表示没有了
+    #[serde(default)]
+    next_openid: String,
+}
+
+/// 一页里的 openid：`{"openid": [...]}`
+#[derive(Default, Deserialize)]
+struct FollowersPageData {
+    #[serde(default)]
+    openid: Vec<String>,
+}
+
+/// 一个关注者的信息，只取用得上的字段（昵称微信恒给空串）
+#[derive(Deserialize)]
+struct UserInfo {
+    #[serde(default)]
+    errcode: i64,
+    #[serde(default)]
+    errmsg: String,
+    /// 0 表示已经取消关注
+    #[serde(default)]
+    subscribe: i64,
+    /// 关注时间，Unix 秒
+    #[serde(default)]
+    subscribe_time: i64,
+}
+
+/// 带 access_token 调一次接口没成的原因
+enum CallFailure {
     /// 微信说 access_token 无效或过期：换新的再试一次
     StaleToken(NotifyError),
+    /// 微信说模板 ID 不对：重新挑模板再试一次
+    BadTemplate(NotifyError),
     Other(NotifyError),
 }
 
-impl SendFailure {
+impl CallFailure {
     fn into_error(self) -> NotifyError {
         match self {
-            Self::StaleToken(error) | Self::Other(error) => error,
+            Self::StaleToken(error) | Self::BadTemplate(error) | Self::Other(error) => error,
         }
     }
+}
+
+/// 模板列表的应答：成功时有 template_list，失败时有 errcode、errmsg
+#[derive(Deserialize)]
+struct TemplateList {
+    #[serde(default)]
+    template_list: Vec<TemplateItem>,
+    #[serde(default)]
+    errcode: i64,
+    #[serde(default)]
+    errmsg: String,
+}
+
+/// 模板列表里的一个模板
+#[derive(Deserialize)]
+struct TemplateItem {
+    template_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    content: String,
 }
 
 impl WeChatMpNotifier {
@@ -171,17 +256,106 @@ impl WeChatMpNotifier {
             base,
             app_id: config.app_id.clone(),
             secret: secret.clone(),
-            template_id: config.template_id.clone(),
-            open_ids: config.open_ids.clone(),
+            template: Mutex::new(Some(config.template_id.clone()).filter(|id| !id.is_empty())),
+            open_ids: config.receiving_open_ids(),
             token: Mutex::new(None),
             progress: Mutex::new(PartialDeliveries::default()),
         }
+    }
+
+    /// 关注测试号的人和各自的关注时间，顺序同微信给的；已取消关注（subscribe=0）的不算。
+    /// 网络请求是同步的（每人还要单查一次关注时间），只在设置页「刷新关注者」时在后台线程里调。
+    /// 某个人的关注时间查不到不算失败，列出来、不带时间；连不上、列表拉不下来才是失败
+    pub fn followers(&self) -> Result<Vec<WeChatMpFollower>, NotifyError> {
+        let open_ids = self.follower_open_ids()?;
+        let mut followers = Vec::new();
+        for open_id in open_ids {
+            match self.with_fresh_token(|token| self.user_info(token, &open_id)) {
+                Ok(info) if info.subscribe == 0 => {}
+                Ok(info) => followers.push(WeChatMpFollower {
+                    open_id,
+                    subscribed_at: subscribed_at(info.subscribe_time),
+                }),
+                Err(NotifyError::Rejected { reason }) => {
+                    tracing::warn!(
+                        "查关注者的关注时间失败（appsecret …{}）：{reason}",
+                        self.secret.tail()
+                    );
+                    followers.push(WeChatMpFollower {
+                        open_id,
+                        subscribed_at: None,
+                    });
+                }
+                Err(error @ NotifyError::Unreachable { .. }) => return Err(error),
+            }
+        }
+        tracing::debug!(
+            "拉到 {} 个关注者（appsecret …{}）",
+            followers.len(),
+            self.secret.tail()
+        );
+        Ok(followers)
+    }
+
+    /// 翻完关注者列表的每一页
+    fn follower_open_ids(&self) -> Result<Vec<String>, NotifyError> {
+        let mut open_ids: Vec<String> = Vec::new();
+        let mut next = String::new();
+        for _ in 0..MAX_FOLLOWER_PAGES {
+            let page = self.with_fresh_token(|token| self.followers_page(token, &next))?;
+            if page.data.openid.is_empty() {
+                break;
+            }
+            open_ids.extend(page.data.openid);
+            let all_listed = page.total > 0 && open_ids.len() >= page.total;
+            if all_listed || page.next_openid.is_empty() || page.next_openid == next {
+                break;
+            }
+            next = page.next_openid;
+        }
+        Ok(open_ids)
+    }
+
+    /// 关注者列表的一页：next 为空就是第一页
+    fn followers_page(&self, token: &str, next: &str) -> Result<FollowersPage, CallFailure> {
+        let mut request = self
+            .agent
+            .get(format!("{}{FOLLOWERS_PATH}", self.base))
+            .query("access_token", token);
+        if !next.is_empty() {
+            request = request.query("next_openid", next);
+        }
+        let text = reply_text(request.call()).map_err(CallFailure::Other)?;
+        let page: FollowersPage =
+            serde_json::from_str(&text).map_err(|_| CallFailure::Other(unexpected_reply()))?;
+        if page.errcode != 0 {
+            return Err(self.call_failure(page.errcode, &page.errmsg, token));
+        }
+        Ok(page)
+    }
+
+    fn user_info(&self, token: &str, open_id: &str) -> Result<UserInfo, CallFailure> {
+        let outcome = self
+            .agent
+            .get(format!("{}{USER_INFO_PATH}", self.base))
+            .query("access_token", token)
+            .query("openid", open_id)
+            .query("lang", "zh_CN")
+            .call();
+        let text = reply_text(outcome).map_err(CallFailure::Other)?;
+        let info: UserInfo =
+            serde_json::from_str(&text).map_err(|_| CallFailure::Other(unexpected_reply()))?;
+        if info.errcode != 0 {
+            return Err(self.call_failure(info.errcode, &info.errmsg, token));
+        }
+        Ok(info)
     }
 
     /// 发给每个还没收到这条提醒的人。有人被拒就整条算失败（发件箱会重试），
     /// 已经收到的人记在内存里，重试时跳过；连不上就停下，留到下一轮
     fn deliver(&self, alert: &Alert) -> Result<(), NotifyError> {
         let message = WeChatMpMessage::from_alert(alert);
+        let link = review_link(alert);
         let identity = alert.identity();
         let mut delivered = lock_fresh(&self.progress).delivered(&identity);
         let mut rejections: Vec<String> = Vec::new();
@@ -191,7 +365,7 @@ impl WeChatMpNotifier {
             if delivered.contains(open_id) {
                 continue;
             }
-            match self.send_to(open_id, &message) {
+            match self.send_to(open_id, &message, link) {
                 Ok(()) => {
                     delivered.insert(open_id.clone());
                 }
@@ -224,18 +398,110 @@ impl WeChatMpNotifier {
         Err(NotifyError::Rejected { reason })
     }
 
-    /// 给一个人发；微信说 access_token 失效就换新的重试一次
-    fn send_to(&self, open_id: &str, message: &WeChatMpMessage) -> Result<(), NotifyError> {
-        let token = self.access_token()?;
-        match self.post_template(&token, open_id, message) {
+    /// 给一个人发；微信说模板不对（在测试号里删了）就重新挑一个再发一次
+    fn send_to(
+        &self,
+        open_id: &str,
+        message: &WeChatMpMessage,
+        link: Option<&str>,
+    ) -> Result<(), NotifyError> {
+        let template_id = self.template_id()?;
+        let sent = self.call_with_token(|token| {
+            self.post_template(token, &template_id, open_id, message, link)
+        });
+        match sent {
             Ok(()) => Ok(()),
-            Err(SendFailure::Other(error)) => Err(error),
-            Err(SendFailure::StaleToken(_)) => {
-                *lock_fresh(&self.token) = None;
-                let token = self.access_token()?;
-                self.post_template(&token, open_id, message)
-                    .map_err(SendFailure::into_error)
+            Err(CallFailure::BadTemplate(_)) => {
+                *lock_fresh(&self.template) = None;
+                let template_id = self.template_id()?;
+                self.with_fresh_token(|token| {
+                    self.post_template(token, &template_id, open_id, message, link)
+                })
             }
+            Err(failure) => Err(failure.into_error()),
+        }
+    }
+
+    /// 测试号里建好的模板（设置页显示在用哪个；发送时挑模板也用它）
+    pub fn templates(&self) -> Result<Vec<WeChatMpTemplate>, NotifyError> {
+        self.with_fresh_token(|token| self.template_list(token))
+    }
+
+    /// 在用的模板 ID；还没有就从测试号的模板里挑一个字段对得上的记下来
+    fn template_id(&self) -> Result<String, NotifyError> {
+        let mut template = lock_fresh(&self.template);
+        if let Some(id) = template.as_ref() {
+            return Ok(id.clone());
+        }
+        let templates = self.templates()?;
+        let Some(picked) = WeChatMpTemplate::pick(&templates) else {
+            return Err(NotifyError::Rejected {
+                reason: NO_TEMPLATE.into(),
+            });
+        };
+        tracing::info!("微信公众号用模板「{}」（{}）", picked.title, picked.id);
+        *template = Some(picked.id.clone());
+        Ok(picked.id.clone())
+    }
+
+    fn template_list(&self, token: &str) -> Result<Vec<WeChatMpTemplate>, CallFailure> {
+        let outcome = self
+            .agent
+            .get(format!("{}{TEMPLATES_PATH}", self.base))
+            .query("access_token", token)
+            .call();
+        let text = reply_text(outcome).map_err(CallFailure::Other)?;
+        let reply: TemplateList =
+            serde_json::from_str(&text).map_err(|_| CallFailure::Other(unexpected_reply()))?;
+        if reply.errcode != 0 {
+            return Err(self.call_failure(reply.errcode, &reply.errmsg, token));
+        }
+        Ok(reply
+            .template_list
+            .into_iter()
+            .map(|item| WeChatMpTemplate {
+                id: item.template_id,
+                title: item.title,
+                content: item.content,
+            })
+            .collect())
+    }
+
+    /// 带缓存的 access_token 调一次接口；微信说 token 失效就换新的再调一次
+    fn with_fresh_token<T>(
+        &self,
+        call: impl Fn(&str) -> Result<T, CallFailure>,
+    ) -> Result<T, NotifyError> {
+        self.call_with_token(call).map_err(CallFailure::into_error)
+    }
+
+    /// 同 [`Self::with_fresh_token`]，但留着失败的种类（发送时要认出模板不对）
+    fn call_with_token<T>(
+        &self,
+        call: impl Fn(&str) -> Result<T, CallFailure>,
+    ) -> Result<T, CallFailure> {
+        let token = self.access_token().map_err(CallFailure::Other)?;
+        match call(&token) {
+            Err(CallFailure::StaleToken(_)) => {
+                *lock_fresh(&self.token) = None;
+                let token = self.access_token().map_err(CallFailure::Other)?;
+                call(&token)
+            }
+            other => other,
+        }
+    }
+
+    /// 微信回了 errcode：token 失效的单独标出来（要换新的重试）
+    fn call_failure(&self, code: i64, errmsg: &str, token: &str) -> CallFailure {
+        let error = NotifyError::Rejected {
+            reason: self.api_error(code, errmsg, &[token]),
+        };
+        if STALE_TOKEN_CODES.contains(&code) {
+            CallFailure::StaleToken(error)
+        } else if code == BAD_TEMPLATE_CODE {
+            CallFailure::BadTemplate(error)
+        } else {
+            CallFailure::Other(error)
         }
     }
 
@@ -278,9 +544,11 @@ impl WeChatMpNotifier {
     fn post_template(
         &self,
         token: &str,
+        template_id: &str,
         open_id: &str,
         message: &WeChatMpMessage,
-    ) -> Result<(), SendFailure> {
+        link: Option<&str>,
+    ) -> Result<(), CallFailure> {
         let data: BTreeMap<&'static str, FieldValue<'_>> = message
             .fields()
             .into_iter()
@@ -288,11 +556,12 @@ impl WeChatMpNotifier {
             .collect();
         let request = TemplateMessage {
             touser: open_id,
-            template_id: &self.template_id,
+            template_id,
+            url: link,
             data,
         };
         let body = serde_json::to_string(&request).map_err(|_| {
-            SendFailure::Other(NotifyError::Rejected {
+            CallFailure::Other(NotifyError::Rejected {
                 reason: "微信模板消息没能编成 JSON".into(),
             })
         })?;
@@ -302,20 +571,13 @@ impl WeChatMpNotifier {
             .query("access_token", token)
             .header("Content-Type", "application/json")
             .send(body.as_str());
-        let text = reply_text(outcome).map_err(SendFailure::Other)?;
+        let text = reply_text(outcome).map_err(CallFailure::Other)?;
         let reply: SendReply =
-            serde_json::from_str(&text).map_err(|_| SendFailure::Other(unexpected_reply()))?;
+            serde_json::from_str(&text).map_err(|_| CallFailure::Other(unexpected_reply()))?;
         if reply.errcode == 0 {
             return Ok(());
         }
-        let error = NotifyError::Rejected {
-            reason: self.api_error(reply.errcode, &reply.errmsg, &[token]),
-        };
-        if STALE_TOKEN_CODES.contains(&reply.errcode) {
-            Err(SendFailure::StaleToken(error))
-        } else {
-            Err(SendFailure::Other(error))
-        }
+        Err(self.call_failure(reply.errcode, &reply.errmsg, token))
     }
 
     /// 微信拒绝时给人看的原因：常见错误码换成中文提示，别的带上 errmsg（先抹掉 appsecret 和 tokens）
@@ -336,6 +598,12 @@ impl WeChatMpNotifier {
     }
 }
 
+/// 点消息打开哪个网页：新差评打开经营宝的评价页（只能到列表，经营宝没有单条评价的地址）；
+/// 掉线、恢复、接口异常要回电脑上处理，测试消息不是真评价，都不给链接
+fn review_link(alert: &Alert) -> Option<&'static str> {
+    (alert.kind == AlertKind::NewBadReview && alert.review_key.is_some()).then_some(REVIEWS_PAGE)
+}
+
 /// 常见错误码的中文提示（设置页测试按钮、发件箱的失败原因里给人看）
 fn errcode_hint(code: i64) -> Option<&'static str> {
     let hint = match code {
@@ -350,12 +618,22 @@ fn errcode_hint(code: i64) -> Option<&'static str> {
         }
         40003 => "接收人 openid 不对，请到测试号页面的用户列表里复制",
         43004 => "接收人没有关注测试号，请让他用微信扫测试号页面上的二维码关注",
-        40037 => "模板 ID 不对，请到测试号页面「模板消息接口」里复制",
+        40037 => "模板不存在（可能在测试号里删了），换用别的模板也没成功",
         47003 => "模板字段对不上，请照抄设置页里的模板内容新建模板",
         45009 => "今天调用接口的次数用完了，明天再试",
+        48001 => "这个公众号没有拉关注者列表的接口权限：测试号有；正式的订阅号要微信认证后才有",
+        46004 => "微信说没有这个用户",
         _ => return None,
     };
     Some(hint)
+}
+
+/// 关注时间（Unix 秒）换成本地时间；没给（0）或不合法就是 None
+fn subscribed_at(seconds: i64) -> Option<chrono::DateTime<Local>> {
+    if seconds <= 0 {
+        return None;
+    }
+    Local.timestamp_opt(seconds, 0).single()
 }
 
 /// 拿锁；锁中毒了（之前有人持锁时 panic）就把里面的状态整份换新：
@@ -433,7 +711,8 @@ impl Notifier for WeChatMpNotifier {
 mod tests {
     use super::*;
     use chrono::{Local, TimeZone};
-    use rm_core::notify::AlertKind;
+    use rm_core::config::WeChatMpRecipient;
+    use rm_core::notify::{AlertKind, WECHAT_MP_TEMPLATE, WeChatMpTemplate};
     use rm_core::{Platform, Review};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -467,6 +746,24 @@ mod tests {
 
         fn touser(&self) -> String {
             self.json()["touser"].as_str().unwrap().to_string()
+        }
+
+        fn is_followers(&self) -> bool {
+            self.target.starts_with("/cgi-bin/user/get?")
+        }
+
+        fn is_user_info(&self) -> bool {
+            self.target.starts_with("/cgi-bin/user/info?")
+        }
+
+        /// 查询串里的一个参数
+        fn query(&self, name: &str) -> Option<String> {
+            let (_, query) = self.target.split_once('?')?;
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
         }
     }
 
@@ -559,15 +856,25 @@ mod tests {
         }
     }
 
+    /// 名单里的人都收提醒
     fn notifier_at(base: String, open_ids: &[&str]) -> WeChatMpNotifier {
+        let recipients: Vec<WeChatMpRecipient> = open_ids
+            .iter()
+            .map(|open_id| WeChatMpRecipient {
+                open_id: (*open_id).to_string(),
+                name: String::new(),
+                enabled: true,
+            })
+            .collect();
+        notifier_for(base, recipients)
+    }
+
+    fn notifier_for(base: String, recipients: Vec<WeChatMpRecipient>) -> WeChatMpNotifier {
         let config = WeChatMpConfig {
             enabled: true,
             app_id: APP_ID.into(),
             template_id: TEMPLATE_ID.into(),
-            open_ids: open_ids
-                .iter()
-                .map(|open_id| (*open_id).to_string())
-                .collect(),
+            recipients,
         };
         WeChatMpNotifier::with_base(base, &config, &SECRET.parse().unwrap())
     }
@@ -624,6 +931,30 @@ mod tests {
             assert_eq!(body["data"][name]["value"], value, "{name}");
         }
         assert_eq!(body["data"]["title"]["value"], "新差评");
+    }
+
+    #[test]
+    fn review_alert_links_to_reviews_page() {
+        let fake = FakeWeChat::serve(happy);
+        let alert = Alert::from_review(&review());
+        assert_eq!(notifier(&fake, &[ALICE]).send(&alert), Ok(()));
+        let received = fake.drain();
+        assert_eq!(
+            received[1].json()["url"],
+            REVIEWS_PAGE,
+            "点消息打开经营宝的评价页"
+        );
+    }
+
+    #[test]
+    fn system_alert_has_no_link() {
+        let fake = FakeWeChat::serve(happy);
+        assert_eq!(notifier(&fake, &[ALICE]).send(&login_lost()), Ok(()));
+        let received = fake.drain();
+        assert!(
+            received[1].json().get("url").is_none(),
+            "掉线要回电脑上处理，不给链接"
+        );
     }
 
     #[test]
@@ -822,6 +1153,389 @@ mod tests {
             assert!(!text.contains(SECRET), "{text}");
             assert!(!text.contains("TOKEN-1"), "{text}");
         }
+    }
+
+    #[test]
+    fn sends_only_to_receiving_recipients() {
+        let fake = FakeWeChat::serve(happy);
+        let recipients = vec![
+            WeChatMpRecipient {
+                open_id: ALICE.into(),
+                name: "店长".into(),
+                enabled: false,
+            },
+            WeChatMpRecipient {
+                open_id: BOB.into(),
+                name: String::new(),
+                enabled: true,
+            },
+        ];
+        let notifier = notifier_for(fake.base.clone(), recipients);
+        assert_eq!(notifier.send(&login_lost()), Ok(()));
+        let sent_to: Vec<String> = fake
+            .drain()
+            .iter()
+            .filter(|request| !request.is_token())
+            .map(Received::touser)
+            .collect();
+        assert_eq!(sent_to, [BOB], "没开「接收提醒」的人不发");
+    }
+
+    const CAROL: &str = "o6_carol_000000000000000000";
+    /// 2026-12-09 17:58:53（北京时间）
+    const SUBSCRIBED_AT: i64 = 1_796_810_333;
+
+    fn followers_page(open_ids: &[&str], total: usize, next_openid: &str) -> (u16, String) {
+        let data = if open_ids.is_empty() {
+            String::new()
+        } else {
+            let quoted: Vec<String> = open_ids.iter().map(|id| format!("\"{id}\"")).collect();
+            format!(r#""data":{{"openid":[{}]}},"#, quoted.join(","))
+        };
+        (
+            200,
+            format!(
+                r#"{{"total":{total},"count":{},{data}"next_openid":"{next_openid}"}}"#,
+                open_ids.len()
+            ),
+        )
+    }
+
+    fn user_info(open_id: &str, subscribe: u8, subscribe_time: i64) -> (u16, String) {
+        (
+            200,
+            format!(
+                r#"{{"subscribe":{subscribe},"openid":"{open_id}","nickname":"","subscribe_time":{subscribe_time},"remark":""}}"#
+            ),
+        )
+    }
+
+    fn local(seconds: i64) -> Option<chrono::DateTime<Local>> {
+        Local.timestamp_opt(seconds, 0).single()
+    }
+
+    #[test]
+    fn followers_walk_pages_and_read_subscribe_time() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                return token("TOKEN-1", 7200);
+            }
+            if received.is_followers() {
+                return match received.query("next_openid").as_deref() {
+                    None => followers_page(&[ALICE, BOB], 3, BOB),
+                    Some(BOB) => followers_page(&[CAROL], 3, CAROL),
+                    Some(_) => followers_page(&[], 3, ""),
+                };
+            }
+            match received.query("openid").as_deref() {
+                Some(ALICE) => user_info(ALICE, 1, SUBSCRIBED_AT),
+                Some(BOB) => user_info(BOB, 0, 0),
+                _ => user_info(CAROL, 1, SUBSCRIBED_AT + 60),
+            }
+        });
+        let followers = notifier(&fake, &[]).followers().unwrap();
+        assert_eq!(
+            followers,
+            [
+                WeChatMpFollower {
+                    open_id: ALICE.into(),
+                    subscribed_at: local(SUBSCRIBED_AT),
+                },
+                WeChatMpFollower {
+                    open_id: CAROL.into(),
+                    subscribed_at: local(SUBSCRIBED_AT + 60),
+                },
+            ],
+            "subscribe=0 的人跳过"
+        );
+        let received = fake.drain();
+        assert_eq!(token_requests(&received), 1, "共用一个 token");
+        let pages: Vec<&Received> = received.iter().filter(|r| r.is_followers()).collect();
+        assert_eq!(pages.len(), 2, "拉够 total 就停：{received:?}");
+        assert_eq!(pages[0].query("access_token").as_deref(), Some("TOKEN-1"));
+        assert_eq!(
+            pages[0].query("next_openid"),
+            None,
+            "第一页不带 next_openid"
+        );
+        assert_eq!(pages[1].query("next_openid").as_deref(), Some(BOB));
+        let infos: Vec<&Received> = received.iter().filter(|r| r.is_user_info()).collect();
+        assert_eq!(infos.len(), 3);
+        assert!(infos.iter().all(|info| info.method == "GET"));
+        assert_eq!(infos[0].query("lang").as_deref(), Some("zh_CN"));
+    }
+
+    #[test]
+    fn followers_stop_at_empty_page() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else if !received.is_followers() {
+                user_info(ALICE, 1, SUBSCRIBED_AT)
+            } else if received.query("next_openid").is_none() {
+                // total 不可信时，靠空页（没有 data 字段）停下
+                followers_page(&[ALICE], 0, ALICE)
+            } else {
+                followers_page(&[], 0, "")
+            }
+        });
+        let followers = notifier(&fake, &[]).followers().unwrap();
+        assert_eq!(followers.len(), 1, "{followers:?}");
+        let received = fake.drain();
+        assert_eq!(received.iter().filter(|r| r.is_followers()).count(), 2);
+        assert_eq!(received.iter().filter(|r| r.is_user_info()).count(), 1);
+    }
+
+    #[test]
+    fn no_followers_is_empty() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else {
+                followers_page(&[], 0, "")
+            }
+        });
+        assert_eq!(notifier(&fake, &[]).followers(), Ok(Vec::new()));
+        assert_eq!(fake.drain().len(), 2);
+    }
+
+    #[test]
+    fn followers_refresh_stale_token_once() {
+        let mut issued = 0;
+        let fake = FakeWeChat::serve(move |received| {
+            if received.is_token() {
+                issued += 1;
+                return token(&format!("TOKEN-{issued}"), 7200);
+            }
+            if received.target.contains("access_token=TOKEN-1") {
+                return errcode(40001, "invalid credential");
+            }
+            if received.is_followers() {
+                followers_page(&[ALICE], 1, ALICE)
+            } else {
+                user_info(ALICE, 1, SUBSCRIBED_AT)
+            }
+        });
+        let followers = notifier(&fake, &[]).followers().unwrap();
+        assert_eq!(followers.len(), 1);
+        assert_eq!(token_requests(&fake.drain()), 2);
+    }
+
+    #[test]
+    fn followers_error_has_hint_and_hides_credentials() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else {
+                errcode(48001, &format!("api unauthorized TOKEN-1 {SECRET}"))
+            }
+        });
+        let error = notifier(&fake, &[]).followers().unwrap_err();
+        assert!(matches!(error, NotifyError::Rejected { .. }), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("48001") && text.contains("权限"), "{text}");
+        assert!(
+            !text.contains(SECRET) && !text.contains("TOKEN-1"),
+            "{text}"
+        );
+
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else {
+                errcode(99999, &format!("weird TOKEN-1 {SECRET}"))
+            }
+        });
+        let text = notifier(&fake, &[]).followers().unwrap_err().to_string();
+        assert!(text.contains("99999"), "{text}");
+        assert!(
+            !text.contains(SECRET) && !text.contains("TOKEN-1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn followers_unreachable_is_unreachable() {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let error = notifier_at(format!("http://127.0.0.1:{port}"), &[])
+            .followers()
+            .unwrap_err();
+        assert!(
+            matches!(error, NotifyError::Unreachable { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn user_info_rejection_keeps_follower_without_time() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else if received.is_followers() {
+                followers_page(&[ALICE, BOB], 2, BOB)
+            } else if received.query("openid").as_deref() == Some(ALICE) {
+                errcode(45009, "api freq out of limit")
+            } else {
+                user_info(BOB, 1, SUBSCRIBED_AT)
+            }
+        });
+        let followers = notifier(&fake, &[]).followers().unwrap();
+        assert_eq!(
+            followers,
+            [
+                WeChatMpFollower {
+                    open_id: ALICE.into(),
+                    subscribed_at: None,
+                },
+                WeChatMpFollower {
+                    open_id: BOB.into(),
+                    subscribed_at: local(SUBSCRIBED_AT),
+                },
+            ],
+            "查不到关注时间也照样列出来"
+        );
+    }
+
+    fn is_templates(received: &Received) -> bool {
+        received
+            .target
+            .starts_with("/cgi-bin/template/get_all_private_template?")
+    }
+
+    /// 测试号里的模板列表应答：（模板 ID，模板内容）
+    fn template_list(templates: &[(&str, &str)]) -> (u16, String) {
+        let list: Vec<serde_json::Value> = templates
+            .iter()
+            .map(|(id, content)| {
+                serde_json::json!({
+                    "template_id": id, "title": "测试", "content": content,
+                    "primary_industry": "", "deputy_industry": "", "example": ""
+                })
+            })
+            .collect();
+        (
+            200,
+            serde_json::json!({ "template_list": list }).to_string(),
+        )
+    }
+
+    /// 配置里没写模板 ID、ALICE 收提醒
+    fn notifier_without_template(fake: &FakeWeChat) -> WeChatMpNotifier {
+        let config = WeChatMpConfig {
+            enabled: true,
+            app_id: APP_ID.into(),
+            template_id: String::new(),
+            recipients: vec![WeChatMpRecipient {
+                open_id: ALICE.into(),
+                name: String::new(),
+                enabled: true,
+            }],
+        };
+        WeChatMpNotifier::with_base(fake.base.clone(), &config, &SECRET.parse().unwrap())
+    }
+
+    fn posted_template_ids(received: &[Received]) -> Vec<String> {
+        received
+            .iter()
+            .filter(|request| request.method == "POST")
+            .map(|request| request.json()["template_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn templates_are_listed() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else {
+                template_list(&[("t1", "{{first.DATA}}"), ("t2", WECHAT_MP_TEMPLATE)])
+            }
+        });
+        let templates = notifier(&fake, &[]).templates().unwrap();
+        assert_eq!(templates.len(), 2);
+        assert_eq!(
+            templates[1],
+            WeChatMpTemplate {
+                id: "t2".into(),
+                title: "测试".into(),
+                content: WECHAT_MP_TEMPLATE.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn empty_template_id_picks_fitting_template_once() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else if is_templates(received) {
+                template_list(&[("other", "{{first.DATA}}"), ("good", WECHAT_MP_TEMPLATE)])
+            } else {
+                ok()
+            }
+        });
+        let notifier = notifier_without_template(&fake);
+        assert_eq!(notifier.send(&Alert::from_review(&review())), Ok(()));
+        assert_eq!(notifier.send(&login_lost()), Ok(()));
+        let received = fake.drain();
+        assert_eq!(posted_template_ids(&received), ["good", "good"]);
+        assert_eq!(
+            received
+                .iter()
+                .filter(|request| is_templates(request))
+                .count(),
+            1,
+            "挑过一次就记住"
+        );
+    }
+
+    #[test]
+    fn deleted_template_is_picked_again() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else if is_templates(received) {
+                template_list(&[("new", WECHAT_MP_TEMPLATE)])
+            } else if received.json()["template_id"] == TEMPLATE_ID {
+                errcode(40037, "invalid template_id")
+            } else {
+                ok()
+            }
+        });
+        assert_eq!(notifier(&fake, &[ALICE]).send(&login_lost()), Ok(()));
+        assert_eq!(
+            posted_template_ids(&fake.drain()),
+            [TEMPLATE_ID, "new"],
+            "模板被删了就重新挑、再发一次"
+        );
+    }
+
+    #[test]
+    fn no_fitting_template_is_rejected_with_hint() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else if is_templates(received) {
+                template_list(&[("other", "{{first.DATA}}")])
+            } else {
+                ok()
+            }
+        });
+        let error = notifier_without_template(&fake)
+            .send(&login_lost())
+            .unwrap_err();
+        assert!(
+            matches!(&error, NotifyError::Rejected { reason } if reason.contains("新增模板")),
+            "{error:?}"
+        );
+        assert!(
+            posted_template_ids(&fake.drain()).is_empty(),
+            "没有模板就不发"
+        );
     }
 
     #[test]
