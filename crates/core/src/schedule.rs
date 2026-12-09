@@ -6,7 +6,11 @@ use std::time::Duration;
 pub fn next_delay(interval_min: u32, jitter_pct: u32, rng: &mut impl Rng) -> Duration {
     let base = interval_min as f64 * 60.0;
     let j = (jitter_pct.min(100) as f64) / 100.0;
-    let factor = if j > 0.0 { rng.random_range(1.0 - j..=1.0 + j) } else { 1.0 };
+    let factor = if j > 0.0 {
+        rng.random_range(1.0 - j..=1.0 + j)
+    } else {
+        1.0
+    };
     Duration::from_secs_f64((base * factor).max(30.0))
 }
 
@@ -19,7 +23,12 @@ pub fn backoff(consecutive_failures: u32, interval_min: u32) -> Duration {
 
 /// 本轮查询窗口 [start_ms, end_ms]
 #[must_use]
-pub fn query_window(last_success_ms: Option<i64>, now_ms: i64, overlap_min: u32, first_lookback_h: u32) -> (i64, i64) {
+pub fn query_window(
+    last_success_ms: Option<i64>,
+    now_ms: i64,
+    overlap_min: u32,
+    first_lookback_h: u32,
+) -> (i64, i64) {
     let start = match last_success_ms {
         Some(t) => t.min(now_ms) - overlap_min as i64 * 60_000,
         None => now_ms - first_lookback_h as i64 * 3_600_000,
@@ -44,14 +53,20 @@ mod tests {
     #[test]
     fn window_first_run() {
         let now = 1_800_000_000_000;
-        assert_eq!(query_window(None, now, 120, 48), (now - 48 * 3_600_000, now));
+        assert_eq!(
+            query_window(None, now, 120, 48),
+            (now - 48 * 3_600_000, now)
+        );
     }
 
     #[test]
     fn window_overlap() {
         let now = 1_800_000_000_000;
         let last = now - 600_000;
-        assert_eq!(query_window(Some(last), now, 120, 48), (last - 120 * 60_000, now));
+        assert_eq!(
+            query_window(Some(last), now, 120, 48),
+            (last - 120 * 60_000, now)
+        );
     }
 
     #[test]

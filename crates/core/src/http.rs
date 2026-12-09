@@ -3,17 +3,16 @@
 //! 依据（docs/接口调研.md「直连」）：2026-11-13 实测 whoami / 美团 / 点评列表只带 cookie、
 //! 不带页面 H5guard 生成的 `mtgsig` 签名，都返回 200 和正常数据。所以登录以后不再需要网页。
 //! 电脑版和安卓版共用这一份（安卓经 rm-ffi 调用）。
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use ureq::config::Config;
 use std::time::Duration;
+use ureq::config::Config;
 
 pub const BASE: &str = "https://ecom.meituan.com";
 /// 网页里评价模块所在的地址；直连请求的 Referer 用它，和页面里发出的请求一致
 pub const REFERER: &str = "https://ecom.meituan.com/emis/evaluation/poi";
 /// 还没从登录网页拿到真实 UA 时的兜底值
-pub const FALLBACK_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+pub const FALLBACK_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,26 +43,53 @@ pub trait Transport {
 pub fn perform(agent: &ureq::Agent, req_id: &str, r: &HttpRequest) -> HttpReply {
     let outcome = if r.method == "GET" {
         let mut b = agent.get(&r.url);
-        for (k, v) in &r.headers { b = b.header(*k, v); }
+        for (k, v) in &r.headers {
+            b = b.header(*k, v);
+        }
         b.call()
     } else {
         let mut b = agent.post(&r.url);
-        for (k, v) in &r.headers { b = b.header(*k, v); }
+        for (k, v) in &r.headers {
+            b = b.header(*k, v);
+        }
         b.send(r.body.as_deref().unwrap_or_default())
     };
     match outcome {
         Ok(mut res) => {
             let status = res.status().as_u16();
-            let set_cookie = res.headers().get_all("set-cookie").iter()
-                .filter_map(|v| v.to_str().ok().map(String::from)).collect();
+            let set_cookie = res
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(String::from))
+                .collect();
             let body = res.body_mut().read_to_string().unwrap_or_default();
-            tracing::debug!("直连 {} {} → {status}（{} 字节）", r.method, strip_query(&r.url), body.len());
-            HttpReply { req_id: req_id.into(), status: Some(status), body, set_cookie, error: None }
+            tracing::debug!(
+                "直连 {} {} → {status}（{} 字节）",
+                r.method,
+                strip_query(&r.url),
+                body.len()
+            );
+            HttpReply {
+                req_id: req_id.into(),
+                status: Some(status),
+                body,
+                set_cookie,
+                error: None,
+            }
         }
         Err(e) => {
             tracing::warn!("直连 {} 失败: {e}", strip_query(&r.url));
-            let kind = if matches!(e, ureq::Error::Timeout(_)) { "timeout" } else { "network" };
-            HttpReply { req_id: req_id.into(), error: Some(kind.into()), ..Default::default() }
+            let kind = if matches!(e, ureq::Error::Timeout(_)) {
+                "timeout"
+            } else {
+                "network"
+            };
+            HttpReply {
+                req_id: req_id.into(),
+                error: Some(kind.into()),
+                ..Default::default()
+            }
         }
     }
 }
@@ -109,7 +135,11 @@ impl Client {
 impl Default for ThreadTransport {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { agent: agent(), tx, rx }
+        Self {
+            agent: agent(),
+            tx,
+            rx,
+        }
     }
 }
 
@@ -124,6 +154,8 @@ impl ThreadTransport {
 impl Transport for ThreadTransport {
     fn send(&self, req_id: &str, req: HttpRequest) {
         let (agent, tx, req_id) = (self.agent.clone(), self.tx.clone(), req_id.to_string());
-        thread::spawn(move || { let _ = tx.send(perform(&agent, &req_id, &req)); });
+        thread::spawn(move || {
+            let _ = tx.send(perform(&agent, &req_id, &req));
+        });
     }
 }

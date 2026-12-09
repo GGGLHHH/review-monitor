@@ -27,7 +27,15 @@ pub struct Alert {
 
 impl Alert {
     pub fn system(kind: AlertKind, title: impl Into<String>, body: impl Into<String>) -> Self {
-        Self { kind, platform: None, star: None, time: None, title: title.into(), body: body.into(), review_key: None }
+        Self {
+            kind,
+            platform: None,
+            star: None,
+            time: None,
+            title: title.into(),
+            body: body.into(),
+            review_key: None,
+        }
     }
 }
 
@@ -41,14 +49,23 @@ const BODY_CHARS: usize = 80;
 /// 星级显示：整数不带小数（1★），半星保留一位（2.5★）
 #[must_use]
 pub fn fmt_star(s: f32) -> String {
-    if (s - s.round()).abs() < 1e-3 { format!("{}", s.round() as i32) } else { format!("{s:.1}") }
+    if (s - s.round()).abs() < 1e-3 {
+        format!("{}", s.round() as i32)
+    } else {
+        format!("{s:.1}")
+    }
 }
 
 #[must_use]
 pub fn alert_for(r: &Review) -> Alert {
     let text: String = r.content.chars().take(BODY_CHARS).collect();
-    let text = if text.is_empty() { "（无文字）".to_string() }
-               else if r.content.chars().count() > BODY_CHARS { format!("{text}…") } else { text };
+    let text = if text.is_empty() {
+        "（无文字）".to_string()
+    } else if r.content.chars().count() > BODY_CHARS {
+        format!("{text}…")
+    } else {
+        text
+    };
     Alert {
         kind: AlertKind::NewBadReview,
         platform: Some(r.platform),
@@ -107,7 +124,10 @@ impl Dispatcher {
                 continue;
             };
             match n.send(&alert_for(&review)) {
-                Ok(()) => { store.mark_sent(item.id)?; rep.sent += 1; }
+                Ok(()) => {
+                    store.mark_sent(item.id)?;
+                    rep.sent += 1;
+                }
                 Err(e) => {
                     tracing::warn!("推送失败 {} {}: {e:#}", item.notifier, item.review_key);
                     store.mark_failed(item.id, now_ms, &format!("{e:#}"))?;
@@ -121,7 +141,9 @@ impl Dispatcher {
     /// 系统消息（掉线、恢复、接口异常）：直接发给所有渠道，不进发件箱
     pub fn system(&self, a: &Alert) {
         for n in &self.notifiers {
-            if let Err(e) = n.send(a) { tracing::warn!("系统消息推送失败 {}: {e:#}", n.id()); }
+            if let Err(e) = n.send(a) {
+                tracing::warn!("系统消息推送失败 {}: {e:#}", n.id());
+            }
         }
     }
 }
@@ -134,9 +156,18 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn rv(content: &str, star: f32) -> Review {
-        Review { key: "dp:1".into(), platform: Platform::Dianping, feedback_id: 1,
-                 add_time: Local.with_ymd_and_hms(2026, 11, 10, 19, 49, 0).unwrap(), star,
-                 content: content.into(), replied: false, source: String::new(), poi_name: String::new(), user_name: String::new() }
+        Review {
+            key: "dp:1".into(),
+            platform: Platform::Dianping,
+            feedback_id: 1,
+            add_time: Local.with_ymd_and_hms(2026, 11, 10, 19, 49, 0).unwrap(),
+            star,
+            content: content.into(),
+            replied: false,
+            source: String::new(),
+            poi_name: String::new(),
+            user_name: String::new(),
+        }
     }
 
     #[test]
@@ -154,12 +185,22 @@ mod tests {
         assert!(alert_for(&rv("", 1.0)).body.ends_with("（无文字）"));
     }
 
-    struct Fake { id: &'static str, ok: bool, got: Arc<Mutex<Vec<String>>> }
+    struct Fake {
+        id: &'static str,
+        ok: bool,
+        got: Arc<Mutex<Vec<String>>>,
+    }
     impl Notifier for Fake {
-        fn id(&self) -> &'static str { self.id }
+        fn id(&self) -> &'static str {
+            self.id
+        }
         fn send(&self, a: &Alert) -> anyhow::Result<()> {
             self.got.lock().unwrap().push(a.title.clone());
-            if self.ok { Ok(()) } else { anyhow::bail!("down") }
+            if self.ok {
+                Ok(())
+            } else {
+                anyhow::bail!("down")
+            }
         }
     }
 
@@ -167,12 +208,26 @@ mod tests {
     fn flush_isolates_failures() {
         let got = Arc::new(Mutex::new(vec![]));
         let d = Dispatcher::new(vec![
-            Box::new(Fake { id: "bad", ok: false, got: got.clone() }),
-            Box::new(Fake { id: "good", ok: true, got: got.clone() }),
+            Box::new(Fake {
+                id: "bad",
+                ok: false,
+                got: got.clone(),
+            }),
+            Box::new(Fake {
+                id: "good",
+                ok: true,
+                got: got.clone(),
+            }),
         ]);
         let mut s = Store::open_in_memory().unwrap();
-        let rules = Rules { meituan_max_star: 3.5, dianping_max_star: 3.5, platforms: Platform::ALL.to_vec(), only_unreplied: false };
-        s.ingest(&[rv("难吃", 1.0)], &rules, &d.ids(), false, 0).unwrap();
+        let rules = Rules {
+            meituan_max_star: 3.5,
+            dianping_max_star: 3.5,
+            platforms: Platform::ALL.to_vec(),
+            only_unreplied: false,
+        };
+        s.ingest(&[rv("难吃", 1.0)], &rules, &d.ids(), false, 0)
+            .unwrap();
         let rep = d.flush(&mut s, 0).unwrap();
         assert_eq!(rep, FlushReport { sent: 1, failed: 1 });
         assert_eq!(got.lock().unwrap().len(), 2);

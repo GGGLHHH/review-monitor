@@ -7,14 +7,12 @@
 use chrono::Local;
 use rm_core::activate::{self, Activation};
 use rm_core::config::Config;
-use rm_core::browse;
-use rm_core::http::{Client, ThreadTransport};
-use std::collections::{BTreeMap, HashMap};
-use rm_core::notify::{fmt_star, Alert, AlertKind, Dispatcher, Notifier};
+use rm_core::http::{Client, HttpReply, ThreadTransport};
+use rm_core::notify::{Alert, AlertKind, Dispatcher, Notifier, fmt_star};
 use rm_core::poller::{self, Login, Poller};
 use rm_core::store::Store;
-use rm_core::Platform;
-use rm_core::http::HttpReply;
+use rm_core::{Platform, browse};
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -74,7 +72,10 @@ impl Notifier for HostNotifier {
         "toast"
     }
     fn send(&self, a: &Alert) -> anyhow::Result<()> {
-        anyhow::ensure!(self.0.notify(a.into()), "系统通知没有发出（可能没有通知权限）");
+        anyhow::ensure!(
+            self.0.notify(a.into()),
+            "系统通知没有发出（可能没有通知权限）"
+        );
         Ok(())
     }
 }
@@ -128,7 +129,11 @@ pub struct FilterGroupInfo {
 #[uniffi::export]
 #[must_use]
 pub fn review_star_options(is_mt: bool, band: String) -> Vec<u8> {
-    let p = if is_mt { Platform::Meituan } else { Platform::Dianping };
+    let p = if is_mt {
+        Platform::Meituan
+    } else {
+        Platform::Dianping
+    };
     browse::stars_in_band(p, &band)
 }
 
@@ -136,13 +141,20 @@ pub fn review_star_options(is_mt: bool, band: String) -> Vec<u8> {
 #[uniffi::export]
 #[must_use]
 pub fn review_filters(is_mt: bool) -> Vec<FilterGroupInfo> {
-    let p = if is_mt { Platform::Meituan } else { Platform::Dianping };
-    browse::filter_groups(p).into_iter().map(|g| FilterGroupInfo {
-        key: g.key.into(),
-        label: g.label.into(),
-        options: g.options.into_iter().map(String::from).collect(),
-        default_value: g.default.into(),
-    }).collect()
+    let p = if is_mt {
+        Platform::Meituan
+    } else {
+        Platform::Dianping
+    };
+    browse::filter_groups(p)
+        .into_iter()
+        .map(|g| FilterGroupInfo {
+            key: g.key.into(),
+            label: g.label.into(),
+            options: g.options.into_iter().map(String::from).collect(),
+            default_value: g.default.into(),
+        })
+        .collect()
 }
 
 #[derive(uniffi::Record, Debug, Clone)]
@@ -219,10 +231,18 @@ impl From<browse::Feedback> for FeedbackInfo {
             deal_name: f.deal_name,
             returned_customer: f.returned_customer,
             replied: f.replied,
-            replies: f.replies.into_iter().map(|r| ReplyInfo {
-                reply_id: r.reply_id, follow_id: r.follow_id, from_merchant: r.from_merchant,
-                name: r.name, content: r.content, time: r.time,
-            }).collect(),
+            replies: f
+                .replies
+                .into_iter()
+                .map(|r| ReplyInfo {
+                    reply_id: r.reply_id,
+                    follow_id: r.follow_id,
+                    from_merchant: r.from_merchant,
+                    name: r.name,
+                    content: r.content,
+                    time: r.time,
+                })
+                .collect(),
         }
     }
 }
@@ -274,12 +294,17 @@ fn apply_settings(base: &Config, s: &Settings) -> Config {
     c.rules.dianping_max_star = (s.dianping_max_star * 2.0).round() / 2.0;
     c.rules.platforms = Platform::ALL
         .into_iter()
-        .filter(|p| match p { Platform::Meituan => s.meituan_on, Platform::Dianping => s.dianping_on })
+        .filter(|p| match p {
+            Platform::Meituan => s.meituan_on,
+            Platform::Dianping => s.dianping_on,
+        })
         .collect();
     c.rules.only_unreplied = s.only_unreplied;
     c.rules.alert_existing_on_first_run = s.alert_existing_on_first_run;
     c.notify.enabled.retain(|n| n != "toast");
-    if s.notify_on { c.notify.enabled.insert(0, "toast".into()); }
+    if s.notify_on {
+        c.notify.enabled.insert(0, "toast".into());
+    }
     c
 }
 
@@ -304,15 +329,27 @@ pub fn parse_launch(uri: String) -> Option<Launch> {
 #[must_use]
 pub fn launch_for_review(key: String) -> Option<Launch> {
     let (platform, feedback_id) = activate::split_key(&key)?;
-    Some(launch_of(&Activation::Review { platform, feedback_id }))
+    Some(launch_of(&Activation::Review {
+        platform,
+        feedback_id,
+    }))
 }
 
 fn launch_of(a: &Activation) -> Launch {
     match a {
-        Activation::Open => Launch { kind: "open".into(), review_key: String::new() },
+        Activation::Open => Launch {
+            kind: "open".into(),
+            review_key: String::new(),
+        },
         // backend：去登录
-        Activation::Backend => Launch { kind: "backend".into(), review_key: String::new() },
-        Activation::Review { .. } => Launch { kind: "review".into(), review_key: a.review_key().unwrap_or_default() },
+        Activation::Backend => Launch {
+            kind: "backend".into(),
+            review_key: String::new(),
+        },
+        Activation::Review { .. } => Launch {
+            kind: "review".into(),
+            review_key: a.review_key().unwrap_or_default(),
+        },
     }
 }
 
@@ -327,7 +364,10 @@ pub fn start_url() -> String {
 #[uniffi::export]
 #[must_use]
 pub fn validate_settings(s: Settings) -> Vec<String> {
-    apply_settings(&Config::default(), &s).validate().err().unwrap_or_default()
+    apply_settings(&Config::default(), &s)
+        .validate()
+        .err()
+        .unwrap_or_default()
 }
 
 #[uniffi::export]
@@ -346,12 +386,16 @@ pub enum EngineError {
 impl Error for EngineError {}
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self { EngineError::Failed { msg } => f.write_str(msg) }
+        match self {
+            EngineError::Failed { msg } => f.write_str(msg),
+        }
     }
 }
 impl From<anyhow::Error> for EngineError {
     fn from(e: anyhow::Error) -> Self {
-        EngineError::Failed { msg: format!("{e:#}") }
+        EngineError::Failed {
+            msg: format!("{e:#}"),
+        }
     }
 }
 
@@ -368,11 +412,19 @@ impl Inner {
     fn open(dir: &Path, host: Arc<dyn Host>) -> anyhow::Result<Self> {
         let config_path = dir.join("config.toml");
         let (cfg, cfg_warn) = Config::load_or_default(&config_path);
-        if let Some(w) = &cfg_warn { tracing::warn!("{w}"); }
+        if let Some(w) = &cfg_warn {
+            tracing::warn!("{w}");
+        }
         let store = Store::open(&dir.join("data.db"))?;
         let disp = dispatcher(&cfg, &host);
         let poller = Poller::new(cfg, store, disp, mono_now());
-        Ok(Self { poller, net: ThreadTransport::default(), host, config_path, cfg_warn })
+        Ok(Self {
+            poller,
+            net: ThreadTransport::default(),
+            host,
+            config_path,
+            cfg_warn,
+        })
     }
 }
 
@@ -394,11 +446,17 @@ fn mono_now() -> Instant {
     use std::sync::OnceLock;
     use std::time::Duration;
     static BASE: OnceLock<(Instant, Option<Duration>)> = OnceLock::new();
-    #[cfg_attr(target_os = "android", expect(unsafe_code, reason = "CLOCK_BOOTTIME 只能用 libc 读"))]
+    #[cfg_attr(
+        target_os = "android",
+        expect(unsafe_code, reason = "CLOCK_BOOTTIME 只能用 libc 读")
+    )]
     fn boottime() -> Option<Duration> {
         #[cfg(target_os = "android")]
         {
-            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             // SAFETY: ts 是本函数里的可写变量，clock_gettime 只往里写一个 timespec
             if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
                 return Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
@@ -419,7 +477,9 @@ fn now_ms() -> i64 {
 
 fn dispatcher(cfg: &Config, host: &Arc<dyn Host>) -> Dispatcher {
     let mut v: Vec<Box<dyn Notifier>> = Vec::new();
-    if cfg.notify.enabled.iter().any(|n| n == "toast") { v.push(Box::new(HostNotifier(host.clone()))); }
+    if cfg.notify.enabled.iter().any(|n| n == "toast") {
+        v.push(Box::new(HostNotifier(host.clone())));
+    }
     Dispatcher::new(v)
 }
 
@@ -427,7 +487,8 @@ static LOG: Once = Once::new();
 
 fn init_logging(dir: &Path) {
     LOG.call_once(|| {
-        use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+        use tracing_subscriber::prelude::*;
+        use tracing_subscriber::{EnvFilter, fmt};
         let filter = EnvFilter::new("info,rm_core=debug,rm_ffi=debug");
         let file = rolling::Builder::new()
             .rotation(rolling::Rotation::DAILY)
@@ -439,7 +500,11 @@ fn init_logging(dir: &Path) {
             .map(|a| fmt::layer().with_writer(Mutex::new(a)).with_ansi(false));
         let reg = tracing_subscriber::registry().with(filter).with(file);
         #[cfg(target_os = "android")]
-        let reg = reg.with(paranoid_android::layer("RM.Core").with_ansi(false).without_time());
+        let reg = reg.with(
+            paranoid_android::layer("RM.Core")
+                .with_ansi(false)
+                .without_time(),
+        );
         let _ = reg.try_init();
     });
 }
@@ -450,12 +515,17 @@ fn fail(m: &str) -> EngineError {
 
 impl Engine {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        if let Ok(g) = self.inner.lock() { return g; }
+        if let Ok(g) = self.inner.lock() {
+            return g;
+        }
         // 某次调用持锁时 panic 了：里面的状态可能只改了一半，不读它。评价、发件箱、登录 cookie、配置都在磁盘上，
         // 整份从磁盘重建；丢掉的只是进行中的这一轮检查，下一拍重新开始。重建也失败就再 panic，下次调用再试
         tracing::error!("Engine 的锁中毒了（之前有调用 panic），从磁盘重建状态");
         self.inner.clear_poison();
-        let mut g = self.inner.lock().expect("刚清掉中毒标记，没有别的调用会在这一瞬间 panic");
+        let mut g = self
+            .inner
+            .lock()
+            .expect("刚清掉中毒标记，没有别的调用会在这一瞬间 panic");
         match Inner::open(&self.data_dir, self.host.clone()) {
             Ok(fresh) => *g = fresh,
             Err(e) => panic!("从磁盘重建 Engine 失败: {e:#}"),
@@ -472,7 +542,9 @@ impl Engine {
     ) -> Result<HttpReply, EngineError> {
         let req = {
             let g = self.lock();
-            if !g.poller.has_credentials() { return Err(fail("还没登录")); }
+            if !g.poller.has_credentials() {
+                return Err(fail("还没登录"));
+            }
             make(&g)?.to_http(g.poller.credentials(), now_ms())
         };
         let reply = self.client.call(req_id, &req);
@@ -503,13 +575,22 @@ impl Engine {
         init_logging(&dir);
         let inner = Inner::open(&dir, host.clone())?;
         tracing::info!("Engine 启动，数据目录 {}", dir.display());
-        Ok(Arc::new(Self { inner: Mutex::new(inner), data_dir: dir, host, client: Client::default() }))
+        Ok(Arc::new(Self {
+            inner: Mutex::new(inner),
+            data_dir: dir,
+            host,
+            client: Client::default(),
+        }))
     }
 
     /// 评价页：按网页版的筛选查一页评价（只读）。**会阻塞到接口返回（最长 15 秒），要在后台线程里调。**
     /// 没登录、登录失效、网络错误都以中文错误返回；登录失效时顺便让监控马上复查登录。
     pub fn fetch_reviews(&self, q: ReviewQuery) -> Result<FeedbackPageInfo, EngineError> {
-        let platform = if q.is_mt { Platform::Meituan } else { Platform::Dianping };
+        let platform = if q.is_mt {
+            Platform::Meituan
+        } else {
+            Platform::Dianping
+        };
         let page = q.page.max(1);
         let mut stars = q.stars.clone();
         stars.sort_unstable();
@@ -520,24 +601,51 @@ impl Engine {
                 return Err(fail("还没取到门店，等第一次检查完成再试"));
             };
             let mut picked: BTreeMap<String, String> = q.filters.into_iter().collect();
-            let band = picked.get("starType").cloned().unwrap_or_else(|| "全部".into());
-            picked.insert("starType".into(), browse::star_band_for(platform, &band, &stars));
-            let body = browse::list_body(platform, &poi, page, BROWSE_PAGE_SIZE, &picked, Local::now());
+            let band = picked
+                .get("starType")
+                .cloned()
+                .unwrap_or_else(|| "全部".into());
+            picked.insert(
+                "starType".into(),
+                browse::star_band_for(platform, &band, &stars),
+            );
+            let body = browse::list_body(
+                platform,
+                &poi,
+                page,
+                BROWSE_PAGE_SIZE,
+                &picked,
+                Local::now(),
+            );
             Ok(poller::Call::List { platform, body })
         })?;
         if reply.status != Some(200) {
-            return Err(fail(&format!("经营宝返回错误（HTTP {}）", reply.status.unwrap_or(0))));
+            return Err(fail(&format!(
+                "经营宝返回错误（HTTP {}）",
+                reply.status.unwrap_or(0)
+            )));
         }
-        let p = browse::parse_page(platform, &reply.body, Local::now()).map_err(|e| fail(&e.to_string()))?;
+        let p = browse::parse_page(platform, &reply.body, Local::now())
+            .map_err(|e| fail(&e.to_string()))?;
         let scanned = p.items.len() as u32;
-        let items = p.items.into_iter().filter(|f| stars.is_empty() || stars.contains(&browse::star_bucket(f.star)));
-        Ok(FeedbackPageInfo { total: p.total, page, page_size: BROWSE_PAGE_SIZE, scanned, items: items.map(Into::into).collect() })
+        let items = p
+            .items
+            .into_iter()
+            .filter(|f| stars.is_empty() || stars.contains(&browse::star_bucket(f.star)));
+        Ok(FeedbackPageInfo {
+            total: p.total,
+            page,
+            page_size: BROWSE_PAGE_SIZE,
+            scanned,
+            items: items.map(Into::into).collect(),
+        })
     }
 
     /// 回复一条评价（key 形如 `dp:3550270840`）。**写操作，回复会公开显示在美团 / 点评上**，
     /// 只能由用户在评价页亲手点「发送」触发。会阻塞到接口返回，要在后台线程里调。成功返回空，失败返回中文原因。
     pub fn reply_review(&self, key: String, content: String) -> Result<(), EngineError> {
-        let (platform, feedback_id) = activate::split_key(&key).ok_or_else(|| fail("评价编号不对"))?;
+        let (platform, feedback_id) =
+            activate::split_key(&key).ok_or_else(|| fail("评价编号不对"))?;
         let body = browse::reply_body(platform, feedback_id, &content).map_err(|e| fail(&e))?;
         let reply = self.direct("reply", |_| Ok(poller::Call::Reply { body }))?;
         browse::reply_outcome(reply.status, &reply.body).map_err(|e| fail(&e))?;
@@ -550,14 +658,18 @@ impl Engine {
         let mut g = self.lock();
         let Inner { poller, net, .. } = &mut *g;
         let (now, ms) = (mono_now(), now_ms());
-        for r in net.drain() { poller.on_reply(&r, now, ms); }
+        for r in net.drain() {
+            poller.on_reply(&r, now, ms);
+        }
         poller.tick(net, now, ms);
     }
 
     /// 登录网页里取到的 cookie（`CookieManager.getCookie` 的原样输出，含 httpOnly）和网页的 UA。
     /// 空的不收，返回 false。掉线状态下会马上用它探测登录。
     pub fn set_credentials(&self, cookie_header: String, user_agent: String) -> bool {
-        self.lock().poller.set_credentials(&cookie_header, &user_agent, mono_now())
+        self.lock()
+            .poller
+            .set_credentials(&cookie_header, &user_agent, mono_now())
     }
 
     /// 有没有保存的登录 cookie（没有就得开登录网页）
@@ -581,14 +693,23 @@ impl Engine {
         if let Ok(n) = g.poller.store.gave_up_count()
             && n > 0
         {
-            if !banner.is_empty() { banner.push_str("  "); }
+            if !banner.is_empty() {
+                banner.push_str("  ");
+            }
             let _ = write!(banner, "有 {n} 条通知多次发送失败已放弃。");
         }
         StatusInfo {
-            login: match st.login { Login::Unknown => 0, Login::In => 1, Login::Out => 2 },
+            login: match st.login {
+                Login::Unknown => 0,
+                Login::In => 1,
+                Login::Out => 2,
+            },
             busy: st.busy,
             message: st.message.clone(),
-            last_ok: st.last_ok.map(|t| format!("上次成功 {}", t.format("%m-%d %H:%M"))).unwrap_or_default(),
+            last_ok: st
+                .last_ok
+                .map(|t| format!("上次成功 {}", t.format("%m-%d %H:%M")))
+                .unwrap_or_default(),
             last_ok_ms: st.last_ok.map(|t| t.timestamp_millis()).unwrap_or(0),
             next_in_secs: match (st.login, st.next_at) {
                 (Login::Out, _) | (_, None) => -1,
@@ -601,21 +722,27 @@ impl Engine {
     /// 列表；only_bad=true 只看差评
     pub fn reviews(&self, only_bad: bool, limit: u32) -> Vec<ReviewRow> {
         let g = self.lock();
-        g.poller.store.recent(limit, only_bad).unwrap_or_default().into_iter().map(|s| {
-            let r = s.review;
-            ReviewRow {
-                key: r.key,
-                platform: r.platform.label().into(),
-                is_mt: r.platform == Platform::Meituan,
-                star: format!("{}★", fmt_star(r.star)),
-                time: r.add_time.format("%m-%d %H:%M").to_string(),
-                content: r.content,
-                source: r.source,
-                replied: r.replied,
-                bad: s.is_bad,
-                read: s.read,
-            }
-        }).collect()
+        g.poller
+            .store
+            .recent(limit, only_bad)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                let r = s.review;
+                ReviewRow {
+                    key: r.key,
+                    platform: r.platform.label().into(),
+                    is_mt: r.platform == Platform::Meituan,
+                    star: format!("{}★", fmt_star(r.star)),
+                    time: r.add_time.format("%m-%d %H:%M").to_string(),
+                    content: r.content,
+                    source: r.source,
+                    replied: r.replied,
+                    bad: s.is_bad,
+                    read: s.read,
+                }
+            })
+            .collect()
     }
 
     pub fn unread_count(&self) -> u32 {
@@ -624,7 +751,9 @@ impl Engine {
 
     pub fn set_read(&self, key: String, read: bool) {
         let mut g = self.lock();
-        if let Err(e) = g.poller.store.set_read(&key, read) { tracing::warn!("改已读失败 {key}: {e:#}"); }
+        if let Err(e) = g.poller.store.set_read(&key, read) {
+            tracing::warn!("改已读失败 {key}: {e:#}");
+        }
         g.poller.list_dirty = true;
     }
 
@@ -682,7 +811,10 @@ mod tests {
         notes: M<Vec<AlertInfo>>,
     }
     impl Host for FakeHost {
-        fn notify(&self, alert: AlertInfo) -> bool { self.notes.lock().unwrap().push(alert); true }
+        fn notify(&self, alert: AlertInfo) -> bool {
+            self.notes.lock().unwrap().push(alert);
+            true
+        }
     }
 
     #[test]
@@ -697,14 +829,27 @@ mod tests {
         assert!(validate_settings(bad).len() >= 2);
         let mut s = d;
         s.dianping_max_star = 2.3; // 按 0.5 取整
-        assert_eq!(apply_settings(&Config::default(), &s).rules.dianping_max_star, 2.5);
+        assert_eq!(
+            apply_settings(&Config::default(), &s)
+                .rules
+                .dianping_max_star,
+            2.5
+        );
     }
 
     #[test]
     fn launch_parsing() {
         let l = parse_launch("review-monitor://open?review=dp:3550718756".into()).unwrap();
-        assert_eq!((l.kind.as_str(), l.review_key.as_str()), ("review", "dp:3550718756"));
-        assert_eq!(parse_launch("review-monitor://open?page=backend".into()).unwrap().kind, "backend");
+        assert_eq!(
+            (l.kind.as_str(), l.review_key.as_str()),
+            ("review", "dp:3550718756")
+        );
+        assert_eq!(
+            parse_launch("review-monitor://open?page=backend".into())
+                .unwrap()
+                .kind,
+            "backend"
+        );
         assert!(parse_launch("https://x".into()).is_none());
         assert_eq!(launch_for_review("mt:1".into()).unwrap().kind, "review");
     }
@@ -723,12 +868,37 @@ mod tests {
         assert!(host.notes.lock().unwrap().is_empty());
         assert!(!e.set_credentials(" ".into(), "UA".into()));
         // 评价页：没登录时直接报错，不发请求
-        let q = ReviewQuery { is_mt: true, page: 1, filters: HashMap::new(), stars: vec![1] };
-        assert!(e.fetch_reviews(q).unwrap_err().to_string().contains("还没登录"));
+        let q = ReviewQuery {
+            is_mt: true,
+            page: 1,
+            filters: HashMap::new(),
+            stars: vec![1],
+        };
+        assert!(
+            e.fetch_reviews(q)
+                .unwrap_err()
+                .to_string()
+                .contains("还没登录")
+        );
         // 回复：先校验内容和编号，再看登录；都不会真的发出去
-        assert!(e.reply_review("dp:1".into(), "  ".into()).unwrap_err().to_string().contains("不能为空"));
-        assert!(e.reply_review("xx".into(), "谢谢".into()).unwrap_err().to_string().contains("编号"));
-        assert!(e.reply_review("dp:1".into(), "谢谢".into()).unwrap_err().to_string().contains("还没登录"));
+        assert!(
+            e.reply_review("dp:1".into(), "  ".into())
+                .unwrap_err()
+                .to_string()
+                .contains("不能为空")
+        );
+        assert!(
+            e.reply_review("xx".into(), "谢谢".into())
+                .unwrap_err()
+                .to_string()
+                .contains("编号")
+        );
+        assert!(
+            e.reply_review("dp:1".into(), "谢谢".into())
+                .unwrap_err()
+                .to_string()
+                .contains("还没登录")
+        );
         assert_eq!(review_filters(false).len(), 5);
         assert_eq!(review_filters(true)[0].default_value, "未回复");
         // 交来 cookie 后存进库，重开 Engine 还在；退出登录就清掉
@@ -751,7 +921,9 @@ mod tests {
 
     struct PanicHost;
     impl Host for PanicHost {
-        fn notify(&self, _alert: AlertInfo) -> bool { panic!("宿主出错") }
+        fn notify(&self, _alert: AlertInfo) -> bool {
+            panic!("宿主出错")
+        }
     }
 
     #[test]
@@ -763,7 +935,12 @@ mod tests {
         assert!(e.take_list_dirty());
         assert!(!e.take_list_dirty(), "取过一次就清掉了（只在内存里）");
         let e2 = e.clone();
-        assert!(thread::spawn(move || e2.system_alert("t".into(), "b".into())).join().is_err(), "通知时 panic");
+        assert!(
+            thread::spawn(move || e2.system_alert("t".into(), "b".into()))
+                .join()
+                .is_err(),
+            "通知时 panic"
+        );
         assert!(e.has_credentials(), "存在磁盘上的照样在");
         assert!(e.take_list_dirty(), "内存状态是重建的：界面会整体刷新一次");
     }

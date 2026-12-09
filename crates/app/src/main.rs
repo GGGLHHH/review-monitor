@@ -8,21 +8,20 @@ mod tray;
 mod webview;
 
 use chrono::Local;
+use rm_core::Platform;
 use rm_core::activate::{self, Activation};
 use rm_core::config::Config;
 use rm_core::cred::Credentials;
 use rm_core::http::ThreadTransport;
-use rm_core::notify::{fmt_star, Alert, AlertKind, Dispatcher};
+use rm_core::notify::{Alert, AlertKind, Dispatcher, fmt_star, toast};
 use rm_core::poller::{Login, Poller};
 use rm_core::store::Store;
-use rm_core::Platform;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::time::{Duration, Instant};
-use rm_core::notify::toast;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 use std::{env, io, ptr};
 use tracing_appender::{non_blocking, rolling};
 use ui::{AppWindow, ReviewRow};
@@ -30,7 +29,12 @@ use webview::{Host, Inbox};
 
 /// Slint 由 ui/*.slint 生成的界面代码
 mod ui {
-    #![expect(clippy::absolute_paths, clippy::unwrap_used, clippy::todo, reason = "slint-build 生成的代码，不归本项目改")]
+    #![expect(
+        clippy::absolute_paths,
+        clippy::unwrap_used,
+        clippy::todo,
+        reason = "slint-build 生成的代码，不归本项目改"
+    )]
     slint::include_modules!();
 }
 
@@ -84,10 +88,17 @@ fn run() -> anyhow::Result<()> {
     }
 
     let (cfg, cfg_warn) = Config::load_or_default(&dirs.config);
-    if let Some(w) = &cfg_warn { tracing::warn!("{w}"); }
+    if let Some(w) = &cfg_warn {
+        tracing::warn!("{w}");
+    }
     let store = Store::open(&dirs.db)?;
     let disp = Dispatcher::build(&cfg.notify.enabled);
-    let poller = Rc::new(RefCell::new(Poller::new(cfg.clone(), store, disp, Instant::now())));
+    let poller = Rc::new(RefCell::new(Poller::new(
+        cfg.clone(),
+        store,
+        disp,
+        Instant::now(),
+    )));
 
     let ui = AppWindow::new()?;
     settings_to_ui(&ui, &cfg);
@@ -113,7 +124,10 @@ fn run() -> anyhow::Result<()> {
         slint::Timer::single_shot(Duration::from_millis(250), move || {
             let ui = ui_w.unwrap();
             match Host::new(ui.window(), &wv_dir, inbox) {
-                Ok(h) => { tracing::info!("WebView 已创建"); *host.borrow_mut() = Some(h); }
+                Ok(h) => {
+                    tracing::info!("WebView 已创建");
+                    *host.borrow_mut() = Some(h);
+                }
                 Err(e) => {
                     tracing::error!("WebView 创建失败: {e:#}");
                     ui.set_banner(format!("后台页面创建失败：{e}。请确认系统已安装 Microsoft Edge WebView2 运行时。").into());
@@ -146,7 +160,9 @@ fn run() -> anyhow::Result<()> {
             let Some(ui) = ui_w.upgrade() else { return };
             let _ = ui.show();
             ui.window().set_minimized(false);
-            if front { activation::bring_to_front(ui.window()); }
+            if front {
+                activation::bring_to_front(ui.window());
+            }
             window_shown.set(true);
             sync();
         }
@@ -160,8 +176,11 @@ fn run() -> anyhow::Result<()> {
             window_shown.set(false);
             sync();
             if !told.replace(true) {
-                Dispatcher::build(&["toast".into()]).system(&Alert::system(AlertKind::LoginRestored,
-                    "差评监控仍在后台运行", "关闭窗口不会停止监控。要退出请右键托盘图标 → 退出。"));
+                Dispatcher::build(&["toast".into()]).system(&Alert::system(
+                    AlertKind::LoginRestored,
+                    "差评监控仍在后台运行",
+                    "关闭窗口不会停止监控。要退出请右键托盘图标 → 退出。",
+                ));
             }
             slint::CloseRequestResponse::HideWindow
         });
@@ -176,7 +195,9 @@ fn run() -> anyhow::Result<()> {
         let sync = sync_backend.clone();
         let ui_w = ui.as_weak();
         ui.on_tab_changed(move |_| {
-            if let Some(ui) = ui_w.upgrade() { ui.set_backend_hint("".into()); }
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_backend_hint("".into());
+            }
             sync();
         });
     }
@@ -197,7 +218,9 @@ fn run() -> anyhow::Result<()> {
         let p = poller.clone();
         ui.on_toggle_read(move |key, read| {
             let mut pp = p.borrow_mut();
-            if let Err(e) = pp.store.set_read(&key, read) { tracing::warn!("改已读状态失败 {key}: {e:#}"); }
+            if let Err(e) = pp.store.set_read(&key, read) {
+                tracing::warn!("改已读状态失败 {key}: {e:#}");
+            }
             pp.list_dirty = true;
         });
     }
@@ -206,14 +229,21 @@ fn run() -> anyhow::Result<()> {
         let pending = pending.clone();
         ui.on_open_review(move |key| {
             let a = activate::split_key(&key)
-                .map(|(platform, feedback_id)| Activation::Review { platform, feedback_id })
+                .map(|(platform, feedback_id)| Activation::Review {
+                    platform,
+                    feedback_id,
+                })
                 .unwrap_or(Activation::Backend);
             *pending.borrow_mut() = Some(a);
         });
     }
     {
         let host = host.clone();
-        ui.on_reload_backend(move || { if let Some(h) = host.borrow().as_ref() { h.goto(webview::START_URL); } });
+        ui.on_reload_backend(move || {
+            if let Some(h) = host.borrow().as_ref() {
+                h.goto(webview::START_URL);
+            }
+        });
     }
     {
         let p = poller.clone();
@@ -229,7 +259,9 @@ fn run() -> anyhow::Result<()> {
                     p.borrow_mut().set_config(cfg, disp, Instant::now());
                     banner.borrow_mut().clear();
                     ui.set_settings_ok(true);
-                    ui.set_settings_msg(format!("已保存 {}", Local::now().format("%H:%M:%S")).into());
+                    ui.set_settings_msg(
+                        format!("已保存 {}", Local::now().format("%H:%M:%S")).into(),
+                    );
                     tracing::info!("设置已保存");
                 }
                 Err(e) => {
@@ -251,7 +283,10 @@ fn run() -> anyhow::Result<()> {
 
     let tray = match tray::Tray::new() {
         Ok(t) => Some(t),
-        Err(e) => { tracing::error!("托盘图标创建失败: {e:#}"); None }
+        Err(e) => {
+            tracing::error!("托盘图标创建失败: {e:#}");
+            None
+        }
     };
 
     // ---- 主循环：每 250ms 驱动一次 ----
@@ -271,108 +306,161 @@ fn run() -> anyhow::Result<()> {
         let on_backend = Cell::new(false);
         let last_size = Cell::new((0u32, 0u32));
         let last_tip = RefCell::new(String::new());
-        main_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
-            let Some(ui) = ui_w.upgrade() else { return };
-            for a in tray::Tray::poll() {
-                match a {
-                    tray::TrayAction::Open => show(true),
-                    tray::TrayAction::CheckNow => p.borrow_mut().check_now(Instant::now()),
-                    tray::TrayAction::Quit => { tracing::info!("从托盘退出"); let _ = slint::quit_event_loop(); return; }
-                }
-            }
-            // 点通知 / 卡片 / 再次双击 exe 传来的跳转请求
-            if let Some(u) = activation::take(&root) {
-                tracing::info!("收到跳转请求: {u}");
-                if let Some(a) = activate::parse(&u) { *pending.borrow_mut() = Some(a); }
-            }
-            let act = pending.borrow_mut().take();
-            if let Some(a) = act {
-                match a {
-                    Activation::Open => show(true),
-                    Activation::Backend => { ui.set_tab(TAB_BACKEND); show(true); }
-                    Activation::Review { platform, feedback_id } => {
-                        if let Some(k) = a.review_key() {
-                            let mut pp = p.borrow_mut();
-                            let _ = pp.store.mark_read(&k);
-                            pp.list_dirty = true;
+        main_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(250),
+            move || {
+                let Some(ui) = ui_w.upgrade() else { return };
+                for a in tray::Tray::poll() {
+                    match a {
+                        tray::TrayAction::Open => show(true),
+                        tray::TrayAction::CheckNow => p.borrow_mut().check_now(Instant::now()),
+                        tray::TrayAction::Quit => {
+                            tracing::info!("从托盘退出");
+                            let _ = slint::quit_event_loop();
+                            return;
                         }
-                        ui.set_tab(TAB_BACKEND);
-                        ui.set_backend_hint("正在定位这条评价…".into());
-                        show(true);
-                        *reveal.borrow_mut() = Some(RevealJob { platform, feedback_id, tries: 0, sent: false, wait_nav: false });
                     }
                 }
-            }
+                // 点通知 / 卡片 / 再次双击 exe 传来的跳转请求
+                if let Some(u) = activation::take(&root) {
+                    tracing::info!("收到跳转请求: {u}");
+                    if let Some(a) = activate::parse(&u) {
+                        *pending.borrow_mut() = Some(a);
+                    }
+                }
+                let act = pending.borrow_mut().take();
+                if let Some(a) = act {
+                    match a {
+                        Activation::Open => show(true),
+                        Activation::Backend => {
+                            ui.set_tab(TAB_BACKEND);
+                            show(true);
+                        }
+                        Activation::Review {
+                            platform,
+                            feedback_id,
+                        } => {
+                            if let Some(k) = a.review_key() {
+                                let mut pp = p.borrow_mut();
+                                let _ = pp.store.mark_read(&k);
+                                pp.list_dirty = true;
+                            }
+                            ui.set_tab(TAB_BACKEND);
+                            ui.set_backend_hint("正在定位这条评价…".into());
+                            show(true);
+                            *reveal.borrow_mut() = Some(RevealJob {
+                                platform,
+                                feedback_id,
+                                tries: 0,
+                                sent: false,
+                                wait_nav: false,
+                            });
+                        }
+                    }
+                }
 
-            let hb = host.borrow();
-            let Some(h) = hb.as_ref() else { return };
-            if let Some(j) = reveal.borrow_mut().as_mut()
-                && !j.sent
-                && !j.wait_nav
-            {
-                h.reveal(j.platform, j.feedback_id);
-                j.sent = true;
-            }
-            // 跟随窗口尺寸
-            let s = ui.window().size();
-            if last_size.get() != (s.width, s.height) { last_size.set((s.width, s.height)); h.layout(ui.window()); }
-            h.pump();
-
-            let msgs: Vec<_> = inbox.borrow_mut().drain(..).collect();
-            let now = Instant::now();
-            let mut entered = false;
-            for m in &msgs {
-                if m.kind == "reveal" { on_reveal_result(&ui, h, &mut reveal.borrow_mut(), m); continue; }
-                if m.kind != "nav" { continue; }
-                on_backend.set(m.is_backend_nav());
-                entered |= m.is_backend_nav();
-                if let Some(u) = &m.ua { *web_ua.borrow_mut() = u.clone(); }
-                if m.is_backend_nav()
-                    && m.on_reviews()
-                    && let Some(j) = reveal.borrow_mut().as_mut()
+                let hb = host.borrow();
+                let Some(h) = hb.as_ref() else { return };
+                if let Some(j) = reveal.borrow_mut().as_mut()
+                    && !j.sent
+                    && !j.wait_nav
                 {
-                    j.wait_nav = false; // 评价页载完了，下一拍重发
+                    h.reveal(j.platform, j.feedback_id);
+                    j.sent = true;
                 }
-            }
-
-            // 网页里登录好了就把 cookie 交给 Poller（读 cookie 时别借着 p：它会转一圈消息循环）
-            let login = p.borrow().status.login;
-            let due = harvest_at.get().is_none_or(|t| login == Login::Out && now.duration_since(t) >= HARVEST_EVERY);
-            if entered || due {
-                harvest_at.set(Some(now));
-                if let Some(header) = h.cookie_header() {
-                    let web = Credentials::from_header(&header, &web_ua.borrow());
-                    let trigger = if entered { harvest::Trigger::EnteredBackend } else { harvest::Trigger::Timer };
-                    let hand = harvest.borrow_mut().should_hand(&web, p.borrow().credentials(), login, trigger);
-                    if hand { p.borrow_mut().set_credentials(&header, &web.user_agent, now); }
+                // 跟随窗口尺寸
+                let s = ui.window().size();
+                if last_size.get() != (s.width, s.height) {
+                    last_size.set((s.width, s.height));
+                    h.layout(ui.window());
                 }
-            }
+                h.pump();
 
-            let mut pp = p.borrow_mut();
-            for r in net.drain() { pp.on_reply(&r, now, now_ms()); }
-            pp.tick(&net, now, now_ms());
+                let msgs: Vec<_> = inbox.borrow_mut().drain(..).collect();
+                let now = Instant::now();
+                let mut entered = false;
+                for m in &msgs {
+                    if m.kind == "reveal" {
+                        on_reveal_result(&ui, h, &mut reveal.borrow_mut(), m);
+                        continue;
+                    }
+                    if m.kind != "nav" {
+                        continue;
+                    }
+                    on_backend.set(m.is_backend_nav());
+                    entered |= m.is_backend_nav();
+                    if let Some(u) = &m.ua {
+                        *web_ua.borrow_mut() = u.clone();
+                    }
+                    if m.is_backend_nav()
+                        && m.on_reviews()
+                        && let Some(j) = reveal.borrow_mut().as_mut()
+                    {
+                        j.wait_nav = false; // 评价页载完了，下一拍重发
+                    }
+                }
 
-            if pp.attention {
-                pp.attention = false;
-                // 网页还停在掉线前的页面：重新载入，没登录会自动跳到登录页。用户正看着就别动它
-                if on_backend.get() && !h.user_visible.get() { h.goto(webview::START_URL); }
-                drop(pp);
-                drop(hb);
-                ui.set_tab(TAB_BACKEND);
-                show(false);
-                sync();
-                pp = p.borrow_mut();
-            }
-            update_status(&ui, &pp, &banner.borrow());
-            if pp.list_dirty {
-                pp.list_dirty = false;
-                refresh_rows(&ui, &pp, &rows);
-            }
-            if let Some(t) = &tray {
-                let tip = format!("差评监控 · {}", pp.status.message);
-                if *last_tip.borrow() != tip { t.set_tooltip(&tip); *last_tip.borrow_mut() = tip; }
-            }
-        });
+                // 网页里登录好了就把 cookie 交给 Poller（读 cookie 时别借着 p：它会转一圈消息循环）
+                let login = p.borrow().status.login;
+                let due = harvest_at
+                    .get()
+                    .is_none_or(|t| login == Login::Out && now.duration_since(t) >= HARVEST_EVERY);
+                if entered || due {
+                    harvest_at.set(Some(now));
+                    if let Some(header) = h.cookie_header() {
+                        let web = Credentials::from_header(&header, &web_ua.borrow());
+                        let trigger = if entered {
+                            harvest::Trigger::EnteredBackend
+                        } else {
+                            harvest::Trigger::Timer
+                        };
+                        let hand = harvest.borrow_mut().should_hand(
+                            &web,
+                            p.borrow().credentials(),
+                            login,
+                            trigger,
+                        );
+                        if hand {
+                            p.borrow_mut()
+                                .set_credentials(&header, &web.user_agent, now);
+                        }
+                    }
+                }
+
+                let mut pp = p.borrow_mut();
+                for r in net.drain() {
+                    pp.on_reply(&r, now, now_ms());
+                }
+                pp.tick(&net, now, now_ms());
+
+                if pp.attention {
+                    pp.attention = false;
+                    // 网页还停在掉线前的页面：重新载入，没登录会自动跳到登录页。用户正看着就别动它
+                    if on_backend.get() && !h.user_visible.get() {
+                        h.goto(webview::START_URL);
+                    }
+                    drop(pp);
+                    drop(hb);
+                    ui.set_tab(TAB_BACKEND);
+                    show(false);
+                    sync();
+                    pp = p.borrow_mut();
+                }
+                update_status(&ui, &pp, &banner.borrow());
+                if pp.list_dirty {
+                    pp.list_dirty = false;
+                    refresh_rows(&ui, &pp, &rows);
+                }
+                if let Some(t) = &tray {
+                    let tip = format!("差评监控 · {}", pp.status.message);
+                    if *last_tip.borrow() != tip {
+                        t.set_tooltip(&tip);
+                        *last_tip.borrow_mut() = tip;
+                    }
+                }
+            },
+        );
     }
 
     slint::run_event_loop_until_quit()?;
@@ -384,18 +472,31 @@ fn run() -> anyhow::Result<()> {
 fn on_reveal_result(ui: &AppWindow, h: &Host, job: &mut Option<RevealJob>, m: &webview::PageMsg) {
     let Some(j) = job.as_mut() else { return };
     let err = m.error.as_deref();
-    tracing::info!("定位评价 {}:{} 结果: {}", j.platform.key_prefix(), j.feedback_id, err.unwrap_or("ok"));
+    tracing::info!(
+        "定位评价 {}:{} 结果: {}",
+        j.platform.key_prefix(),
+        j.feedback_id,
+        err.unwrap_or("ok")
+    );
     match err {
-        None => { ui.set_backend_hint("".into()); *job = None; }
+        None => {
+            ui.set_backend_hint("".into());
+            *job = None;
+        }
         // 页面还没加载好 / 不在评价页：载入评价页，载完再试
         Some("no_rm" | "no_iframe") if j.tries + 1 < REVEAL_TRIES => {
             j.tries += 1;
             j.sent = false;
             j.wait_nav = true;
-            if !(err == Some("no_rm") && m.on_reviews()) { h.goto(webview::START_URL); }
+            if !(err == Some("no_rm") && m.on_reviews()) {
+                h.goto(webview::START_URL);
+            }
         }
         Some("not_found") => {
-            ui.set_backend_hint("当前列表里没找到这条评价（可能被筛选条件挡住，或不在第一页），请在下面手动翻找".into());
+            ui.set_backend_hint(
+                "当前列表里没找到这条评价（可能被筛选条件挡住，或不在第一页），请在下面手动翻找"
+                    .into(),
+            );
             *job = None;
         }
         Some(_) => {
@@ -407,7 +508,11 @@ fn on_reveal_result(ui: &AppWindow, h: &Host, job: &mut Option<RevealJob>, m: &w
 
 fn update_status(ui: &AppWindow, p: &Poller, banner: &str) {
     let st = &p.status;
-    ui.set_logged_in(match st.login { Login::Unknown => 0, Login::In => 1, Login::Out => 2 });
+    ui.set_logged_in(match st.login {
+        Login::Unknown => 0,
+        Login::In => 1,
+        Login::Out => 2,
+    });
     ui.set_busy(st.busy);
     ui.set_status_text(st.message.clone().into());
     let next = match (st.busy, st.next_at, st.login) {
@@ -415,18 +520,31 @@ fn update_status(ui: &AppWindow, p: &Poller, banner: &str) {
         (_, _, Login::Out) => "监控已暂停，登录后自动恢复".into(),
         (_, Some(t), _) => {
             let left = t.saturating_duration_since(Instant::now()).as_secs();
-            if left >= 60 { format!("{} 分 {} 秒后再次检查", left / 60, left % 60) } else { format!("{left} 秒后再次检查") }
+            if left >= 60 {
+                format!("{} 分 {} 秒后再次检查", left / 60, left % 60)
+            } else {
+                format!("{left} 秒后再次检查")
+            }
         }
         _ => String::new(),
     };
-    let last = st.last_ok.map(|t| format!("上次成功 {}", t.format("%m-%d %H:%M"))).unwrap_or_default();
-    let sep = if last.is_empty() || next.is_empty() { "" } else { " · " };
+    let last = st
+        .last_ok
+        .map(|t| format!("上次成功 {}", t.format("%m-%d %H:%M")))
+        .unwrap_or_default();
+    let sep = if last.is_empty() || next.is_empty() {
+        ""
+    } else {
+        " · "
+    };
     ui.set_next_text(format!("{last}{sep}{next}").into());
     let mut b = banner.to_string();
     if let Ok(n) = p.store.gave_up_count()
         && n > 0
     {
-        if !b.is_empty() { b.push_str("  "); }
+        if !b.is_empty() {
+            b.push_str("  ");
+        }
         let _ = write!(b, "有 {n} 条通知多次发送失败已放弃，详见日志。");
     }
     ui.set_banner(b.into());
@@ -435,22 +553,25 @@ fn update_status(ui: &AppWindow, p: &Poller, banner: &str) {
 fn refresh_rows(ui: &AppWindow, p: &Poller, rows: &VecModel<ReviewRow>) {
     let only_bad = ui.get_only_bad();
     let list = p.store.recent(LIST_LIMIT, only_bad).unwrap_or_default();
-    let v: Vec<ReviewRow> = list.iter().map(|s| {
-        let r = &s.review;
-        ReviewRow {
-            key: r.key.clone().into(),
-            platform: r.platform.label().into(),
-            is_mt: r.platform == Platform::Meituan,
-            star: format!("{}★", fmt_star(r.star)).into(),
-            star_value: r.star,
-            time: r.add_time.format("%m-%d %H:%M").to_string().into(),
-            content: r.content.clone().into(),
-            source: r.source.clone().into(),
-            replied: r.replied,
-            bad: s.is_bad,
-            read: s.read,
-        }
-    }).collect();
+    let v: Vec<ReviewRow> = list
+        .iter()
+        .map(|s| {
+            let r = &s.review;
+            ReviewRow {
+                key: r.key.clone().into(),
+                platform: r.platform.label().into(),
+                is_mt: r.platform == Platform::Meituan,
+                star: format!("{}★", fmt_star(r.star)).into(),
+                star_value: r.star,
+                time: r.add_time.format("%m-%d %H:%M").to_string().into(),
+                content: r.content.clone().into(),
+                source: r.source.clone().into(),
+                replied: r.replied,
+                bad: s.is_bad,
+                read: s.read,
+            }
+        })
+        .collect();
     rows.set_vec(v);
     let unread = p.store.unread_bad_count().unwrap_or(0);
     ui.set_unread(unread as i32);
@@ -458,7 +579,10 @@ fn refresh_rows(ui: &AppWindow, p: &Poller, rows: &VecModel<ReviewRow>) {
     ui.set_list_summary(SharedString::from(if only_bad {
         format!("共 {bad_total} 条差评，未读 {unread} 条")
     } else {
-        format!("最近 {} 条评价（其中差评 {bad_total} 条）", rows.row_count())
+        format!(
+            "最近 {} 条评价（其中差评 {bad_total} 条）",
+            rows.row_count()
+        )
     }));
 }
 
@@ -486,18 +610,25 @@ fn settings_from_ui(ui: &AppWindow, base: &Config) -> Config {
     c.poll.max_pages = ui.get_s_max_pages().round() as u32;
     c.rules.meituan_max_star = (ui.get_s_mt_star() * 2.0).round() / 2.0;
     c.rules.dianping_max_star = (ui.get_s_dp_star() * 2.0).round() / 2.0;
-    c.rules.platforms = Platform::ALL.into_iter()
-        .filter(|p| match p { Platform::Meituan => ui.get_s_mt_on(), Platform::Dianping => ui.get_s_dp_on() })
+    c.rules.platforms = Platform::ALL
+        .into_iter()
+        .filter(|p| match p {
+            Platform::Meituan => ui.get_s_mt_on(),
+            Platform::Dianping => ui.get_s_dp_on(),
+        })
         .collect();
     c.rules.only_unreplied = ui.get_s_only_unreplied();
     c.rules.alert_existing_on_first_run = ui.get_s_alert_existing();
     c.notify.enabled.retain(|n| n != "toast");
-    if ui.get_s_toast_on() { c.notify.enabled.insert(0, "toast".into()); }
+    if ui.get_s_toast_on() {
+        c.notify.enabled.insert(0, "toast".into());
+    }
     c
 }
 
 fn init_logging(dir: &Path) -> Option<non_blocking::WorkerGuard> {
-    use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+    use tracing_subscriber::prelude::*;
+    use tracing_subscriber::{EnvFilter, fmt};
     let appender = rolling::Builder::new()
         .rotation(rolling::Rotation::DAILY)
         .filename_prefix("review-monitor")
@@ -506,7 +637,8 @@ fn init_logging(dir: &Path) -> Option<non_blocking::WorkerGuard> {
         .build(dir)
         .ok()?;
     let (nb, guard) = tracing_appender::non_blocking(appender);
-    let filter = EnvFilter::try_from_env("RM_LOG").unwrap_or_else(|_| EnvFilter::new("info,review_monitor=debug,rm_core=debug"));
+    let filter = EnvFilter::try_from_env("RM_LOG")
+        .unwrap_or_else(|_| EnvFilter::new("info,review_monitor=debug,rm_core=debug"));
     tracing_subscriber::registry()
         .with(filter)
         .with(fmt::layer().with_writer(nb).with_ansi(false))
@@ -518,22 +650,35 @@ fn init_logging(dir: &Path) -> Option<non_blocking::WorkerGuard> {
 /// 全局命名互斥量：同一时间只允许一个实例（避免两份程序同时用一个登录态轮询）
 #[expect(unsafe_code, reason = "命名互斥量要调 Win32 API")]
 fn single_instance() -> Option<isize> {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\review-monitor-single-instance\0".encode_utf16().collect();
+    let name: Vec<u16> = "Local\\review-monitor-single-instance\0"
+        .encode_utf16()
+        .collect();
     // SAFETY: name 是以 0 结尾的 UTF-16，调用期间活着；安全属性传空指针表示默认
     let h = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
-    if h.is_null() { return Some(0); }
+    if h.is_null() {
+        return Some(0);
+    }
     // SAFETY: 只读当前线程的错误码
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return None; }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return None;
+    }
     Some(h as isize)
 }
 
 #[expect(unsafe_code, reason = "启动失败时弹系统对话框要调 Win32 API")]
 fn message_box(text: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
     let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let c: Vec<u16> = "差评监控".encode_utf16().chain([0]).collect();
     // SAFETY: t、c 是以 0 结尾的 UTF-16，调用期间活着；没有父窗口传空指针
-    unsafe { MessageBoxW(ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            t.as_ptr(),
+            c.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        )
+    };
 }

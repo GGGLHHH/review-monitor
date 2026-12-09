@@ -31,30 +31,57 @@ mod tests {
     use chrono::Local;
 
     fn rv(p: Platform, star: f32, replied: bool) -> Review {
-        Review { key: Review::make_key(p, 1), platform: p, feedback_id: 1, add_time: Local::now(), star,
-                 content: String::new(), replied, source: String::new(), poi_name: String::new(), user_name: String::new() }
+        Review {
+            key: Review::make_key(p, 1),
+            platform: p,
+            feedback_id: 1,
+            add_time: Local::now(),
+            star,
+            content: String::new(),
+            replied,
+            source: String::new(),
+            poi_name: String::new(),
+            user_name: String::new(),
+        }
     }
     fn rules() -> Rules {
-        Rules { meituan_max_star: 3.5, dianping_max_star: 3.5, platforms: Platform::ALL.to_vec(), only_unreplied: false }
+        Rules {
+            meituan_max_star: 3.5,
+            dianping_max_star: 3.5,
+            platforms: Platform::ALL.to_vec(),
+            only_unreplied: false,
+        }
     }
 
     #[test]
     fn threshold_boundary() {
         assert!(rules().is_bad(&rv(Platform::Meituan, 3.5, false)));
         assert!(!rules().is_bad(&rv(Platform::Meituan, 3.6, false)));
-        let r = Rules { dianping_max_star: 2.0, ..rules() };
-        assert!(!r.is_bad(&rv(Platform::Dianping, 2.5, false)), "平台阈值独立");
+        let r = Rules {
+            dianping_max_star: 2.0,
+            ..rules()
+        };
+        assert!(
+            !r.is_bad(&rv(Platform::Dianping, 2.5, false)),
+            "平台阈值独立"
+        );
     }
 
     #[test]
     fn platform_disabled() {
-        let r = Rules { platforms: vec![Platform::Meituan], ..rules() };
+        let r = Rules {
+            platforms: vec![Platform::Meituan],
+            ..rules()
+        };
         assert!(!r.is_bad(&rv(Platform::Dianping, 1.0, false)));
     }
 
     #[test]
     fn only_unreplied() {
-        let r = Rules { only_unreplied: true, ..rules() };
+        let r = Rules {
+            only_unreplied: true,
+            ..rules()
+        };
         assert!(!r.is_bad(&rv(Platform::Meituan, 1.0, true)));
         assert!(r.is_bad(&rv(Platform::Meituan, 1.0, false)));
     }

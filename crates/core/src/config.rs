@@ -3,8 +3,8 @@ use crate::model::Platform;
 use crate::rules::Rules;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use std::fs;
+use std::path::Path;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -43,18 +43,31 @@ pub struct NotifyCfg {
 
 impl Default for PollCfg {
     fn default() -> Self {
-        Self { interval_minutes: 3, jitter_percent: 20, overlap_minutes: 120, first_run_lookback_hours: 48, max_pages: 5 }
+        Self {
+            interval_minutes: 3,
+            jitter_percent: 20,
+            overlap_minutes: 120,
+            first_run_lookback_hours: 48,
+            max_pages: 5,
+        }
     }
 }
 impl Default for RulesCfg {
     fn default() -> Self {
-        Self { meituan_max_star: 3.5, dianping_max_star: 3.5, platforms: Platform::ALL.to_vec(),
-               only_unreplied: false, alert_existing_on_first_run: false }
+        Self {
+            meituan_max_star: 3.5,
+            dianping_max_star: 3.5,
+            platforms: Platform::ALL.to_vec(),
+            only_unreplied: false,
+            alert_existing_on_first_run: false,
+        }
     }
 }
 impl Default for NotifyCfg {
     fn default() -> Self {
-        Self { enabled: vec!["toast".into()] }
+        Self {
+            enabled: vec!["toast".into()],
+        }
     }
 }
 
@@ -65,18 +78,34 @@ impl Config {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut e = Vec::new();
         let p = &self.poll;
-        if !(1..=120).contains(&p.interval_minutes) { e.push("轮询间隔必须在 1–120 分钟之间".into()); }
-        if p.jitter_percent > 50 { e.push("随机抖动必须在 0–50% 之间".into()); }
-        if p.overlap_minutes > 24 * 60 { e.push("重叠回看不能超过 1440 分钟".into()); }
-        if !(1..=24 * 30).contains(&p.first_run_lookback_hours) { e.push("首次回看必须在 1–720 小时之间".into()); }
-        if !(1..=50).contains(&p.max_pages) { e.push("最大翻页数必须在 1–50 之间".into()); }
+        if !(1..=120).contains(&p.interval_minutes) {
+            e.push("轮询间隔必须在 1–120 分钟之间".into());
+        }
+        if p.jitter_percent > 50 {
+            e.push("随机抖动必须在 0–50% 之间".into());
+        }
+        if p.overlap_minutes > 24 * 60 {
+            e.push("重叠回看不能超过 1440 分钟".into());
+        }
+        if !(1..=24 * 30).contains(&p.first_run_lookback_hours) {
+            e.push("首次回看必须在 1–720 小时之间".into());
+        }
+        if !(1..=50).contains(&p.max_pages) {
+            e.push("最大翻页数必须在 1–50 之间".into());
+        }
         let r = &self.rules;
         for (name, v) in [("美团", r.meituan_max_star), ("点评", r.dianping_max_star)] {
-            if !(0.5..=5.0).contains(&v) { e.push(format!("{name}差评阈值必须在 0.5–5 星之间")); }
+            if !(0.5..=5.0).contains(&v) {
+                e.push(format!("{name}差评阈值必须在 0.5–5 星之间"));
+            }
         }
-        if r.platforms.is_empty() { e.push("至少要监控一个平台".into()); }
+        if r.platforms.is_empty() {
+            e.push("至少要监控一个平台".into());
+        }
         for n in &self.notify.enabled {
-            if !KNOWN_NOTIFIERS.contains(&n.as_str()) { e.push(format!("未知的推送渠道：{n}")); }
+            if !KNOWN_NOTIFIERS.contains(&n.as_str()) {
+                e.push(format!("未知的推送渠道：{n}"));
+            }
         }
         if e.is_empty() { Ok(()) } else { Err(e) }
     }
@@ -94,16 +123,24 @@ impl Config {
     /// 读配置；文件不存在 → 默认值；损坏或不合法 → 默认值 + 警告，并把原文件备份为 `.bad`
     #[must_use]
     pub fn load_or_default(path: &Path) -> (Config, Option<String>) {
-        let Ok(text) = fs::read_to_string(path) else { return (Config::default(), None) };
-        let parsed = toml::from_str::<Config>(&text).map_err(|e| e.to_string()).and_then(|c| {
-            c.validate().map(|_| c).map_err(|errs| errs.join("；"))
-        });
+        let Ok(text) = fs::read_to_string(path) else {
+            return (Config::default(), None);
+        };
+        let parsed = toml::from_str::<Config>(&text)
+            .map_err(|e| e.to_string())
+            .and_then(|c| c.validate().map(|_| c).map_err(|errs| errs.join("；")));
         match parsed {
             Ok(c) => (c, None),
             Err(why) => {
                 let bak = path.with_extension("toml.bad");
                 let _ = fs::copy(path, &bak);
-                (Config::default(), Some(format!("配置文件有误，已改用默认配置（原文件备份为 {}）：{why}", bak.display())))
+                (
+                    Config::default(),
+                    Some(format!(
+                        "配置文件有误，已改用默认配置（原文件备份为 {}）：{why}",
+                        bak.display()
+                    )),
+                )
             }
         }
     }
@@ -111,7 +148,9 @@ impl Config {
     /// 校验后原子写入（先写临时文件再改名）
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate().map_err(|e| anyhow::anyhow!(e.join("；")))?;
-        if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
         let tmp = path.with_extension("toml.tmp");
         fs::write(&tmp, toml::to_string_pretty(self)?)?;
         fs::rename(&tmp, path)?;
@@ -126,10 +165,23 @@ mod tests {
     #[test]
     fn defaults_match_spec() {
         let c = Config::default();
-        assert_eq!((c.poll.interval_minutes, c.poll.jitter_percent, c.poll.overlap_minutes), (3, 20, 120));
+        assert_eq!(
+            (
+                c.poll.interval_minutes,
+                c.poll.jitter_percent,
+                c.poll.overlap_minutes
+            ),
+            (3, 20, 120)
+        );
         assert_eq!((c.poll.first_run_lookback_hours, c.poll.max_pages), (48, 5));
-        assert_eq!((c.rules.meituan_max_star, c.rules.dianping_max_star), (3.5, 3.5));
-        assert_eq!(c.rules.platforms, vec![Platform::Meituan, Platform::Dianping]);
+        assert_eq!(
+            (c.rules.meituan_max_star, c.rules.dianping_max_star),
+            (3.5, 3.5)
+        );
+        assert_eq!(
+            c.rules.platforms,
+            vec![Platform::Meituan, Platform::Dianping]
+        );
         assert!(!c.rules.only_unreplied && !c.rules.alert_existing_on_first_run);
         assert_eq!(c.notify.enabled, vec!["toast".to_string()]);
         assert!(c.validate().is_ok());

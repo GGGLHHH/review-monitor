@@ -39,9 +39,19 @@ pub fn parse_list(platform: Platform, body: &str) -> Result<ListPage, ParseError
             .and_then(Value::as_f64)
             .or_else(|| f.get("score").and_then(Value::as_f64))
             .ok_or(ParseError::Shape("score"))? as f32;
-        let add_ms = f.get("addTime").and_then(Value::as_i64).ok_or(ParseError::Shape("addTime"))?;
-        let add_time = Local.timestamp_millis_opt(add_ms).single().ok_or(ParseError::Shape("addTime"))?;
-        let non_empty = |k: &str| f.get(k).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let add_ms = f
+            .get("addTime")
+            .and_then(Value::as_i64)
+            .ok_or(ParseError::Shape("addTime"))?;
+        let add_time = Local
+            .timestamp_millis_opt(add_ms)
+            .single()
+            .ok_or(ParseError::Shape("addTime"))?;
+        let non_empty = |k: &str| {
+            f.get(k)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        };
         let replied = f.get("replyCount").and_then(Value::as_i64).unwrap_or(0) > 0
             || non_empty("merchantReplyList")
             || non_empty("replyList");
@@ -69,7 +79,10 @@ pub fn clean_text(s: &str) -> String {
     let mut in_tag = false;
     for ch in s.chars() {
         match (in_tag, ch) {
-            (false, '<') => { in_tag = true; out.push(' '); }
+            (false, '<') => {
+                in_tag = true;
+                out.push(' ');
+            }
             (true, '>') => in_tag = false,
             (true, _) => {}
             (false, c) => out.push(c),
@@ -126,13 +139,23 @@ mod tests {
 
     #[test]
     fn parse_rejects_non_json_and_bad_shape() {
-        assert_eq!(parse_list(Platform::Meituan, "<html>").unwrap_err(), ParseError::Json);
-        assert_eq!(parse_list(Platform::Meituan, r#"{"code":401}"#).unwrap_err(), ParseError::Shape("data.data"));
+        assert_eq!(
+            parse_list(Platform::Meituan, "<html>").unwrap_err(),
+            ParseError::Json
+        );
+        assert_eq!(
+            parse_list(Platform::Meituan, r#"{"code":401}"#).unwrap_err(),
+            ParseError::Shape("data.data")
+        );
     }
 
     #[test]
     fn parse_empty_list() {
-        let p = parse_list(Platform::Dianping, r#"{"data":{"data":{"total":0,"feedbacks":null}}}"#).unwrap();
+        let p = parse_list(
+            Platform::Dianping,
+            r#"{"data":{"data":{"total":0,"feedbacks":null}}}"#,
+        )
+        .unwrap();
         assert_eq!(p.total, 0);
         assert!(p.reviews.is_empty());
     }

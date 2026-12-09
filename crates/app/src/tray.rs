@@ -16,7 +16,9 @@ pub struct Tray {
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn load_icon() -> anyhow::Result<Icon> {
-    let img = image::load_from_memory(ICON_PNG)?.resize(64, 64, FilterType::Lanczos3).into_rgba8();
+    let img = image::load_from_memory(ICON_PNG)?
+        .resize(64, 64, FilterType::Lanczos3)
+        .into_rgba8();
     let (w, h) = img.dimensions();
     Ok(Icon::from_rgba(img.into_raw(), w, h)?)
 }
@@ -56,8 +58,15 @@ impl Tray {
         }
         while let Ok(e) = TrayIconEvent::receiver().try_recv() {
             match e {
-                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
-                | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => v.push(TrayAction::Open),
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => v.push(TrayAction::Open),
                 _ => {}
             }
         }

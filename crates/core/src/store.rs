@@ -3,7 +3,7 @@ use crate::model::{Platform, Review};
 use crate::rules::Rules;
 use anyhow::Result;
 use chrono::{DateTime, Local, TimeZone};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 /// 失败后下一次重试的等待（分钟），第 5 次失败即放弃
@@ -61,7 +61,14 @@ impl Store {
 
     /// 入库；返回本次**新出现**的差评。`baseline=true` 时只入库、不进发件箱。
     /// 已存在的评价只刷新「是否已回复」。
-    pub fn ingest(&mut self, reviews: &[Review], rules: &Rules, notifiers: &[&str], baseline: bool, now_ms: i64) -> Result<Vec<Review>> {
+    pub fn ingest(
+        &mut self,
+        reviews: &[Review],
+        rules: &Rules,
+        notifiers: &[&str],
+        baseline: bool,
+        now_ms: i64,
+    ) -> Result<Vec<Review>> {
         let tx = self.conn.transaction()?;
         let mut fresh = Vec::new();
         for r in reviews {
@@ -73,7 +80,10 @@ impl Store {
                         r.replied, r.source, r.poi_name, r.user_name, bad, now_ms],
             )?;
             if inserted == 0 {
-                tx.execute("UPDATE reviews SET replied=?2 WHERE key=?1", params![r.key, r.replied])?;
+                tx.execute(
+                    "UPDATE reviews SET replied=?2 WHERE key=?1",
+                    params![r.key, r.replied],
+                )?;
                 continue;
             }
             if bad {
@@ -97,19 +107,31 @@ impl Store {
             "SELECT id, review_key, notifier, attempts FROM outbox WHERE status='pending' AND next_at<=?1 ORDER BY id",
         )?;
         let rows = st.query_map([now_ms], |r| {
-            Ok(OutboxItem { id: r.get(0)?, review_key: r.get(1)?, notifier: r.get(2)?, attempts: r.get(3)? })
+            Ok(OutboxItem {
+                id: r.get(0)?,
+                review_key: r.get(1)?,
+                notifier: r.get(2)?,
+                attempts: r.get(3)?,
+            })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn mark_sent(&self, id: i64) -> Result<()> {
-        self.conn.execute("UPDATE outbox SET status='sent', attempts=attempts+1, last_error=NULL WHERE id=?1", [id])?;
+        self.conn.execute(
+            "UPDATE outbox SET status='sent', attempts=attempts+1, last_error=NULL WHERE id=?1",
+            [id],
+        )?;
         Ok(())
     }
 
     /// 记一次失败：按 1/5/15/15 分钟排下一次，第 5 次失败标记 gave_up
     pub fn mark_failed(&self, id: i64, now_ms: i64, err: &str) -> Result<()> {
-        let attempts: u32 = self.conn.query_row("SELECT attempts FROM outbox WHERE id=?1", [id], |r| r.get(0))?;
+        let attempts: u32 =
+            self.conn
+                .query_row("SELECT attempts FROM outbox WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
         let attempts = attempts + 1;
         if attempts >= MAX_ATTEMPTS {
             self.conn.execute(
@@ -127,20 +149,30 @@ impl Store {
     }
 
     pub fn outbox_status(&self, id: i64) -> Result<(String, u32, i64)> {
-        Ok(self.conn.query_row("SELECT status, attempts, next_at FROM outbox WHERE id=?1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?)
+        Ok(self.conn.query_row(
+            "SELECT status, attempts, next_at FROM outbox WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
     }
 
     /// 放弃发送的条数（界面上提示）
     pub fn gave_up_count(&self) -> Result<u32> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM outbox WHERE status='gave_up'", [], |r| r.get(0))?)
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM outbox WHERE status='gave_up'",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn get_review(&self, key: &str) -> Result<Option<Review>> {
         Ok(self
             .conn
-            .query_row(&format!("SELECT {COLS} FROM reviews WHERE key=?1"), [key], row_to_stored)
+            .query_row(
+                &format!("SELECT {COLS} FROM reviews WHERE key=?1"),
+                [key],
+                row_to_stored,
+            )
             .optional()?
             .map(|s| s.review))
     }
@@ -157,7 +189,11 @@ impl Store {
     }
 
     pub fn unread_bad_count(&self) -> Result<u32> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM reviews WHERE is_bad=1 AND read=0", [], |r| r.get(0))?)
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM reviews WHERE is_bad=1 AND read=0",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn mark_read(&self, key: &str) -> Result<()> {
@@ -165,12 +201,16 @@ impl Store {
     }
 
     pub fn set_read(&self, key: &str, read: bool) -> Result<()> {
-        self.conn.execute("UPDATE reviews SET read=?2 WHERE key=?1", rusqlite::params![key, read as i32])?;
+        self.conn.execute(
+            "UPDATE reviews SET read=?2 WHERE key=?1",
+            rusqlite::params![key, read as i32],
+        )?;
         Ok(())
     }
 
     pub fn mark_all_read(&self) -> Result<()> {
-        self.conn.execute("UPDATE reviews SET read=1 WHERE read=0", [])?;
+        self.conn
+            .execute("UPDATE reviews SET read=1 WHERE read=0", [])?;
         Ok(())
     }
 
@@ -179,18 +219,27 @@ impl Store {
         let all = self.recent(u32::MAX, false)?;
         let tx = self.conn.transaction()?;
         for s in all {
-            tx.execute("UPDATE reviews SET is_bad=?2 WHERE key=?1", params![s.review.key, rules.is_bad(&s.review)])?;
+            tx.execute(
+                "UPDATE reviews SET is_bad=?2 WHERE key=?1",
+                params![s.review.key, rules.is_bad(&s.review)],
+            )?;
         }
         tx.commit()?;
         Ok(())
     }
 
     pub fn get_state(&self, k: &str) -> Result<Option<String>> {
-        Ok(self.conn.query_row("SELECT v FROM state WHERE k=?1", [k], |r| r.get(0)).optional()?)
+        Ok(self
+            .conn
+            .query_row("SELECT v FROM state WHERE k=?1", [k], |r| r.get(0))
+            .optional()?)
     }
 
     pub fn set_state(&self, k: &str, v: &str) -> Result<()> {
-        self.conn.execute("INSERT INTO state(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", [k, v])?;
+        self.conn.execute(
+            "INSERT INTO state(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            [k, v],
+        )?;
         Ok(())
     }
 }
@@ -200,7 +249,10 @@ const COLS: &str = "key,platform,feedback_id,add_time,star,content,replied,sourc
 fn row_to_stored(r: &rusqlite::Row) -> rusqlite::Result<StoredReview> {
     let ms = |i: usize| -> rusqlite::Result<DateTime<Local>> {
         let v: i64 = r.get(i)?;
-        Ok(Local.timestamp_millis_opt(v).single().unwrap_or_else(Local::now))
+        Ok(Local
+            .timestamp_millis_opt(v)
+            .single()
+            .unwrap_or_else(Local::now))
     };
     let p: String = r.get(1)?;
     Ok(StoredReview {
@@ -227,12 +279,26 @@ mod tests {
     use super::*;
 
     fn rv(p: Platform, id: i64, star: f32) -> Review {
-        Review { key: Review::make_key(p, id), platform: p, feedback_id: id,
-                 add_time: Local.timestamp_millis_opt(1_794_000_000_000 + id).unwrap(), star,
-                 content: format!("c{id}"), replied: false, source: String::new(), poi_name: "店".into(), user_name: "u".into() }
+        Review {
+            key: Review::make_key(p, id),
+            platform: p,
+            feedback_id: id,
+            add_time: Local.timestamp_millis_opt(1_794_000_000_000 + id).unwrap(),
+            star,
+            content: format!("c{id}"),
+            replied: false,
+            source: String::new(),
+            poi_name: "店".into(),
+            user_name: "u".into(),
+        }
     }
     fn rules() -> Rules {
-        Rules { meituan_max_star: 3.5, dianping_max_star: 3.5, platforms: Platform::ALL.to_vec(), only_unreplied: false }
+        Rules {
+            meituan_max_star: 3.5,
+            dianping_max_star: 3.5,
+            platforms: Platform::ALL.to_vec(),
+            only_unreplied: false,
+        }
     }
     const NOW: i64 = 1_800_000_000_000;
 
@@ -240,8 +306,18 @@ mod tests {
     fn dedupe_same_key_twice() {
         let mut s = Store::open_in_memory().unwrap();
         let batch = [rv(Platform::Meituan, 1, 1.0), rv(Platform::Meituan, 2, 5.0)];
-        assert_eq!(s.ingest(&batch, &rules(), &["toast"], false, NOW).unwrap().len(), 1, "只有差评算新差评");
-        assert!(s.ingest(&batch, &rules(), &["toast"], false, NOW).unwrap().is_empty());
+        assert_eq!(
+            s.ingest(&batch, &rules(), &["toast"], false, NOW)
+                .unwrap()
+                .len(),
+            1,
+            "只有差评算新差评"
+        );
+        assert!(
+            s.ingest(&batch, &rules(), &["toast"], false, NOW)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(s.due_outbox(NOW).unwrap().len(), 1);
         assert_eq!(s.recent(10, false).unwrap().len(), 2);
     }
@@ -249,18 +325,43 @@ mod tests {
     #[test]
     fn same_id_different_platform_is_distinct() {
         let mut s = Store::open_in_memory().unwrap();
-        let batch = [rv(Platform::Meituan, 7, 1.0), rv(Platform::Dianping, 7, 1.0)];
-        assert_eq!(s.ingest(&batch, &rules(), &["toast"], false, NOW).unwrap().len(), 2);
+        let batch = [
+            rv(Platform::Meituan, 7, 1.0),
+            rv(Platform::Dianping, 7, 1.0),
+        ];
+        assert_eq!(
+            s.ingest(&batch, &rules(), &["toast"], false, NOW)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn set_read_toggles_and_counts() {
         let mut s = Store::open_in_memory().unwrap();
-        s.ingest(&[rv(Platform::Dianping, 1, 1.0), rv(Platform::Dianping, 2, 2.0)], &rules(), &["toast"], false, NOW).unwrap();
+        s.ingest(
+            &[
+                rv(Platform::Dianping, 1, 1.0),
+                rv(Platform::Dianping, 2, 2.0),
+            ],
+            &rules(),
+            &["toast"],
+            false,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(s.unread_bad_count().unwrap(), 2);
         s.set_read("dp:1", true).unwrap();
         assert_eq!(s.unread_bad_count().unwrap(), 1);
-        let read_of = |s: &Store, k: &str| s.recent(10, true).unwrap().into_iter().find(|r| r.review.key == k).unwrap().read;
+        let read_of = |s: &Store, k: &str| {
+            s.recent(10, true)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.review.key == k)
+                .unwrap()
+                .read
+        };
         assert!(read_of(&s, "dp:1"));
         s.set_read("dp:1", false).unwrap();
         assert!(!read_of(&s, "dp:1"));
@@ -270,7 +371,14 @@ mod tests {
     #[test]
     fn baseline_no_outbox() {
         let mut s = Store::open_in_memory().unwrap();
-        s.ingest(&[rv(Platform::Dianping, 1, 1.0)], &rules(), &["toast"], true, NOW).unwrap();
+        s.ingest(
+            &[rv(Platform::Dianping, 1, 1.0)],
+            &rules(),
+            &["toast"],
+            true,
+            NOW,
+        )
+        .unwrap();
         assert!(s.due_outbox(NOW).unwrap().is_empty());
         assert_eq!(s.recent(10, true).unwrap().len(), 1);
     }
@@ -278,7 +386,14 @@ mod tests {
     #[test]
     fn outbox_retry_schedule() {
         let mut s = Store::open_in_memory().unwrap();
-        s.ingest(&[rv(Platform::Meituan, 1, 1.0)], &rules(), &["toast"], false, NOW).unwrap();
+        s.ingest(
+            &[rv(Platform::Meituan, 1, 1.0)],
+            &rules(),
+            &["toast"],
+            false,
+            NOW,
+        )
+        .unwrap();
         let id = s.due_outbox(NOW).unwrap()[0].id;
         let mut t = NOW;
         for (i, wait) in [1i64, 5, 15, 15].iter().enumerate() {
@@ -301,7 +416,14 @@ mod tests {
         let p = dir.path().join("d.db");
         {
             let mut s = Store::open(&p).unwrap();
-            s.ingest(&[rv(Platform::Meituan, 1, 1.0)], &rules(), &["toast"], false, NOW).unwrap();
+            s.ingest(
+                &[rv(Platform::Meituan, 1, 1.0)],
+                &rules(),
+                &["toast"],
+                false,
+                NOW,
+            )
+            .unwrap();
         }
         let s = Store::open(&p).unwrap();
         assert_eq!(s.due_outbox(NOW).unwrap().len(), 1);
@@ -310,7 +432,14 @@ mod tests {
     #[test]
     fn multi_notifier_rows() {
         let mut s = Store::open_in_memory().unwrap();
-        s.ingest(&[rv(Platform::Meituan, 1, 1.0)], &rules(), &["toast", "x"], false, NOW).unwrap();
+        s.ingest(
+            &[rv(Platform::Meituan, 1, 1.0)],
+            &rules(),
+            &["toast", "x"],
+            false,
+            NOW,
+        )
+        .unwrap();
         let due = s.due_outbox(NOW).unwrap();
         assert_eq!(due.len(), 2);
         s.mark_sent(due[0].id).unwrap();

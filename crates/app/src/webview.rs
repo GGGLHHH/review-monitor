@@ -1,15 +1,15 @@
 //! 后台页面：wry(WebView2) 作为子窗口嵌在 Slint 主窗口的内容区，注入 web/reveal.js。
 //! 只负责登录界面与定位评价。评价数据由 rm-core 直接请求接口，不经过网页；
 //! 登录后从这里取 cookie（含 httpOnly 的会话凭据）交给 Poller，时机见 [`crate::harvest`]。
-use rm_core::http::BASE;
 use rm_core::Platform;
+use rm_core::http::BASE;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 #[cfg(debug_assertions)]
 use std::env;
-use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
-use wry::{dpi, NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, dpi};
 
 pub use rm_core::poller::START_URL;
 const REVEAL_JS: &str = include_str!("../../../web/reveal.js");
@@ -31,13 +31,19 @@ pub struct PageMsg {
 impl PageMsg {
     /// 进到了经营宝后台（不是登录页）。只有这时网页里的 cookie 才可能是登录态
     pub fn is_backend_nav(&self) -> bool {
-        self.kind == "nav" && self.href.as_deref().is_some_and(|u| {
-            u.strip_prefix(BASE).is_some_and(|rest| rest.starts_with('/')) && !u.contains("/bizaccount/login") && !u.contains("login.html")
-        })
+        self.kind == "nav"
+            && self.href.as_deref().is_some_and(|u| {
+                u.strip_prefix(BASE)
+                    .is_some_and(|rest| rest.starts_with('/'))
+                    && !u.contains("/bizaccount/login")
+                    && !u.contains("login.html")
+            })
     }
 
     pub fn on_reviews(&self) -> bool {
-        self.href.as_deref().is_some_and(|x| x.contains("evaluation/poi"))
+        self.href
+            .as_deref()
+            .is_some_and(|x| x.contains("evaluation/poi"))
     }
 }
 
@@ -62,7 +68,8 @@ pub struct Host {
 impl Host {
     pub fn new(window: &slint::Window, data_dir: &Path, inbox: Inbox) -> anyhow::Result<Self> {
         // WebContext 要活得比 WebView 久：整个进程只建一个
-        let ctx: &'static mut WebContext = Box::leak(Box::new(WebContext::new(Some(data_dir.to_path_buf()))));
+        let ctx: &'static mut WebContext =
+            Box::leak(Box::new(WebContext::new(Some(data_dir.to_path_buf()))));
         let handle = window.window_handle();
         let pending_urls: Rc<RefCell<VecDeque<String>>> = Rc::default();
         let pu = pending_urls.clone();
@@ -97,15 +104,27 @@ impl Host {
                 NewWindowResponse::Deny
             })
             .build_as_child(&handle)?;
-        Ok(Self { wv, user_visible: Rc::new(Cell::new(false)), pending_urls })
+        Ok(Self {
+            wv,
+            user_visible: Rc::new(Cell::new(false)),
+            pending_urls,
+        })
     }
 
     /// 经营宝的完整 cookie 头（含 httpOnly 的会话凭据）。直接读 WebView2 的 cookie 库，
     /// 与当前页面无关；一个都没有时返回 Some("")，读不到返回 None。
     pub fn cookie_header(&self) -> Option<String> {
-        let cs = self.wv.cookies_for_url(&format!("{BASE}/"))
-            .inspect_err(|e| tracing::warn!("读网页 cookie 失败: {e}")).ok()?;
-        Some(cs.iter().map(|c| format!("{}={}", c.name(), c.value())).collect::<Vec<_>>().join("; "))
+        let cs = self
+            .wv
+            .cookies_for_url(&format!("{BASE}/"))
+            .inspect_err(|e| tracing::warn!("读网页 cookie 失败: {e}"))
+            .ok()?;
+        Some(
+            cs.iter()
+                .map(|c| format!("{}={}", c.name(), c.value()))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     }
 
     fn bounds_for(window: &slint::Window) -> Rect {
@@ -115,7 +134,8 @@ impl Host {
         let y = (TOPBAR_H * k).round() as u32;
         Rect {
             position: dpi::PhysicalPosition::new(x as i32, y as i32).into(),
-            size: dpi::PhysicalSize::new(s.width.saturating_sub(x), s.height.saturating_sub(y)).into(),
+            size: dpi::PhysicalSize::new(s.width.saturating_sub(x), s.height.saturating_sub(y))
+                .into(),
         }
     }
 
@@ -125,7 +145,9 @@ impl Host {
 
     pub fn set_shown(&self, on: bool) {
         let _ = self.wv.set_visible(on);
-        if on { let _ = self.wv.focus(); }
+        if on {
+            let _ = self.wv.focus();
+        }
     }
 
     /// 处理页面里请求打开的新窗口链接
@@ -147,7 +169,11 @@ impl Host {
 
 fn truncate(s: &str, n: usize) -> String {
     let t: String = s.chars().take(n).collect();
-    if s.chars().count() > n { format!("{t}…") } else { t }
+    if s.chars().count() > n {
+        format!("{t}…")
+    } else {
+        t
+    }
 }
 
 #[cfg(test)]
@@ -155,7 +181,8 @@ mod tests {
     use super::*;
 
     fn nav(href: &str) -> PageMsg {
-        serde_json::from_value(serde_json::json!({ "kind": "nav", "href": href, "ua": "UA" })).unwrap()
+        serde_json::from_value(serde_json::json!({ "kind": "nav", "href": href, "ua": "UA" }))
+            .unwrap()
     }
 
     #[test]
@@ -165,7 +192,13 @@ mod tests {
         assert!(!nav("https://ecom.meituan.com/bizaccount/login.html?continue=x").is_backend_nav());
         assert!(!nav("https://epassport.meituan.com/account/login").is_backend_nav());
         assert!(!nav("https://ecom.meituan.com.evil.example/").is_backend_nav());
-        assert!(!PageMsg { kind: "reveal".into(), ..nav(START_URL) }.is_backend_nav());
+        assert!(
+            !PageMsg {
+                kind: "reveal".into(),
+                ..nav(START_URL)
+            }
+            .is_backend_nav()
+        );
     }
 
     #[test]
@@ -173,6 +206,8 @@ mod tests {
         let js = reveal_js(Platform::Dianping, 42);
         assert!(js.contains("window.__rm.reveal('dianping','42')"), "{js}");
         // 平台名要和 reveal.js 里的键对得上
-        for p in Platform::ALL { assert!(REVEAL_JS.contains(&format!("{}: '", p.js_name()))); }
+        for p in Platform::ALL {
+            assert!(REVEAL_JS.contains(&format!("{}: '", p.js_name())));
+        }
     }
 }

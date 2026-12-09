@@ -4,17 +4,18 @@
 //! 不碰网页：网页只用来登录，登录完宿主把 cookie 交给 [`Poller::set_credentials`]，之后就可以关掉网页。
 //! 掉线判断：列表 / 门店接口明说没登录（401、303）就是掉线；回了别的怪东西，再带着 cookie 问一次
 //! whoami（「我是谁」），答不上来才算登录失效。掉线后只用 whoami 慢慢探测，等用户重新登录。
+use crate::browse::is_login_lost;
 use crate::config::Config;
 use crate::cred::Credentials;
-use crate::http::{HttpReply, HttpRequest, Transport, BASE, FALLBACK_UA, REFERER};
+use crate::http::{BASE, FALLBACK_UA, HttpReply, HttpRequest, REFERER, Transport};
 use crate::model::Platform;
 use crate::notify::{Alert, AlertKind, Dispatcher};
-use crate::browse::is_login_lost;
 use crate::parse::parse_list;
 use crate::schedule::{backoff, next_delay, query_window};
 use crate::store::Store;
 use chrono::{DateTime, Local, TimeZone};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -36,16 +37,22 @@ const MANUAL_LOGOUT: &str = "manual";
 const CRED_KEY: &str = "credentials";
 
 /// 经营宝评价页：登录网页的起始地址（没登录会自动跳到登录页，登录完跳回这里）
-pub const START_URL: &str = "https://ecom.meituan.com/meishi/?cate=6103#https://ecom.meituan.com/emis/evaluation/poi";
+pub const START_URL: &str =
+    "https://ecom.meituan.com/meishi/?cate=6103#https://ecom.meituan.com/emis/evaluation/poi";
 
 /// 要发的接口请求。轮询只用只读的三种；Reply 是评价页里用户亲手点「发送」才发的写操作
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     Whoami,
     Pois,
-    List { platform: Platform, body: String },
+    List {
+        platform: Platform,
+        body: String,
+    },
     /// 回复评价（body 由 `browse::reply_body` 生成）
-    Reply { body: String },
+    Reply {
+        body: String,
+    },
 }
 
 impl Call {
@@ -54,17 +61,33 @@ impl Call {
     pub fn to_http(&self, cred: &Credentials, now_ms: i64) -> HttpRequest {
         let (method, path, body) = match self {
             Call::Whoami => ("GET", "/emis/gw/account/biz/getUserInfo", None),
-            Call::Pois => ("GET", "/emis/gw/rpc/TFeedbackListNewService/getCityPoiListSimple", None),
+            Call::Pois => (
+                "GET",
+                "/emis/gw/rpc/TFeedbackListNewService/getCityPoiListSimple",
+                None,
+            ),
             Call::List { platform, body } => {
                 let svc = match platform {
-                    Platform::Meituan => "/emis/gw/rpc/TFeedbackListNewService/queryMTFeedbackPCNew",
-                    Platform::Dianping => "/emis/gw/rpc/TFeedbackListNewService/queryDPFeedbackPCNew",
+                    Platform::Meituan => {
+                        "/emis/gw/rpc/TFeedbackListNewService/queryMTFeedbackPCNew"
+                    }
+                    Platform::Dianping => {
+                        "/emis/gw/rpc/TFeedbackListNewService/queryDPFeedbackPCNew"
+                    }
                 };
                 ("POST", svc, Some(body.clone()))
             }
-            Call::Reply { body } => ("POST", "/emis/gw/rpc/TFeedbackListNewService/followReplyPCNew", Some(body.clone())),
+            Call::Reply { body } => (
+                "POST",
+                "/emis/gw/rpc/TFeedbackListNewService/followReplyPCNew",
+                Some(body.clone()),
+            ),
         };
-        let ua = if cred.user_agent.is_empty() { FALLBACK_UA.to_string() } else { cred.user_agent.clone() };
+        let ua = if cred.user_agent.is_empty() {
+            FALLBACK_UA.to_string()
+        } else {
+            cred.user_agent.clone()
+        };
         let mut headers = vec![
             ("Cookie", cred.header()),
             ("User-Agent", ua),
@@ -75,7 +98,12 @@ impl Call {
             headers.push(("Content-Type", "application/json".to_string()));
             headers.push(("Origin", BASE.to_string()));
         }
-        HttpRequest { method, url: format!("{BASE}{path}?_tm={now_ms}"), headers, body }
+        HttpRequest {
+            method,
+            url: format!("{BASE}{path}?_tm={now_ms}"),
+            headers,
+            body,
+        }
     }
 }
 
@@ -99,7 +127,11 @@ pub struct Status {
 enum Step {
     Whoami,
     Pois,
-    List { platform: Platform, poi: String, page: u32 },
+    List {
+        platform: Platform,
+        poi: String,
+        page: u32,
+    },
 }
 
 struct Waiting {
@@ -121,9 +153,14 @@ struct Cycle {
 }
 
 enum State {
-    Idle { next: Instant },
+    Idle {
+        next: Instant,
+    },
     Running(Cycle),
-    LoginLost { next_probe: Instant, probe: Option<String> },
+    LoginLost {
+        next_probe: Instant,
+        probe: Option<String>,
+    },
 }
 
 pub struct Poller {
@@ -147,18 +184,39 @@ pub struct Poller {
 
 impl Poller {
     pub fn new(cfg: Config, store: Store, disp: Dispatcher, now: Instant) -> Self {
-        let last_ok = store.get_state("last_success").ok().flatten().and_then(|v| v.parse::<i64>().ok())
+        let last_ok = store
+            .get_state("last_success")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
             .and_then(|ms| Local.timestamp_millis_opt(ms).single());
-        let cred = store.get_state(CRED_KEY).ok().flatten().filter(|s| !s.is_empty())
-            .and_then(|s| Credentials::unseal(&s)).unwrap_or_default();
+        let cred = store
+            .get_state(CRED_KEY)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| Credentials::unseal(&s))
+            .unwrap_or_default();
         Self {
-            cfg, store, disp,
+            cfg,
+            store,
+            disp,
             rng: StdRng::from_os_rng(),
-            state: State::Idle { next: now + FIRST_CHECK_DELAY },
-            failures: 0, seq: 0,
+            state: State::Idle {
+                next: now + FIRST_CHECK_DELAY,
+            },
+            failures: 0,
+            seq: 0,
             last_flush: now,
-            cred, cred_at: None,
-            status: Status { login: Login::Unknown, busy: false, last_ok, next_at: Some(now + FIRST_CHECK_DELAY), message: "正在启动…".into() },
+            cred,
+            cred_at: None,
+            status: Status {
+                login: Login::Unknown,
+                busy: false,
+                last_ok,
+                next_at: Some(now + FIRST_CHECK_DELAY),
+                message: "正在启动…".into(),
+            },
             list_dirty: true,
             attention: false,
         }
@@ -181,14 +239,20 @@ impl Poller {
     /// 掉线状态下会马上用它探测一次；返回 false 表示是空的、没收下。
     pub fn set_credentials(&mut self, cookie_header: &str, user_agent: &str, now: Instant) -> bool {
         let mut c = Credentials::from_header(cookie_header, user_agent);
-        if c.is_empty() { return false; }
-        if c.user_agent.is_empty() { c.user_agent = self.cred.user_agent.clone(); }
+        if c.is_empty() {
+            return false;
+        }
+        if c.user_agent.is_empty() {
+            c.user_agent = self.cred.user_agent.clone();
+        }
         if c != self.cred {
             tracing::info!("收到登录 cookie {} 个", c.cookies.len());
             let new_session = c.session() != self.cred.session();
             self.cred = c;
             self.save_credentials();
-            if new_session { self.forget_pois(now); }
+            if new_session {
+                self.forget_pois(now);
+            }
         }
         self.cred_at = Some(now);
         if let State::LoginLost { next_probe, probe } = &mut self.state {
@@ -201,33 +265,55 @@ impl Poller {
     /// 重新登录过，可能换了账号：缓存的门店作废，下一轮重新取。
     /// 正在跑的一轮用的是旧账号，也作废，马上重来
     fn forget_pois(&mut self, now: Instant) {
-        if let Err(e) = self.store.set_state("pois", "") { tracing::error!("清门店缓存失败: {e:#}"); }
-        if matches!(self.state, State::Running(_)) { self.schedule_next(now, Duration::ZERO); }
+        if let Err(e) = self.store.set_state("pois", "") {
+            tracing::error!("清门店缓存失败: {e:#}");
+        }
+        if matches!(self.state, State::Running(_)) {
+            self.schedule_next(now, Duration::ZERO);
+        }
     }
 
     fn save_credentials(&self) {
-        let v = if self.cred.is_empty() { String::new() } else { self.cred.seal() };
-        if let Err(e) = self.store.set_state(CRED_KEY, &v) { tracing::error!("保存登录 cookie 失败: {e:#}"); }
+        let v = if self.cred.is_empty() {
+            String::new()
+        } else {
+            self.cred.seal()
+        };
+        if let Err(e) = self.store.set_state(CRED_KEY, &v) {
+            tracing::error!("保存登录 cookie 失败: {e:#}");
+        }
     }
 
     /// 应用新配置（已校验）。阈值变化会重新标记列表；下一轮按新间隔排期。
     pub fn set_config(&mut self, cfg: Config, disp: Dispatcher, now: Instant) {
         if cfg.rules() != self.cfg.rules() {
-            if let Err(e) = self.store.reclassify(&cfg.rules()) { tracing::warn!("重新标记失败: {e:#}"); }
+            if let Err(e) = self.store.reclassify(&cfg.rules()) {
+                tracing::warn!("重新标记失败: {e:#}");
+            }
             self.list_dirty = true;
         }
         self.cfg = cfg;
         self.disp = disp;
         if let State::Idle { next } = &mut self.state {
-            *next = now + next_delay(self.cfg.poll.interval_minutes, self.cfg.poll.jitter_percent, &mut self.rng);
+            *next = now
+                + next_delay(
+                    self.cfg.poll.interval_minutes,
+                    self.cfg.poll.jitter_percent,
+                    &mut self.rng,
+                );
             self.status.next_at = Some(*next);
         }
     }
 
     pub fn check_now(&mut self, now: Instant) {
         match &mut self.state {
-            State::Idle { next } => { *next = now; }
-            State::LoginLost { next_probe, probe } => { *next_probe = now; *probe = None; }
+            State::Idle { next } => {
+                *next = now;
+            }
+            State::LoginLost { next_probe, probe } => {
+                *next_probe = now;
+                *probe = None;
+            }
             State::Running(_) => {}
         }
     }
@@ -238,7 +324,10 @@ impl Poller {
         self.cred = Credentials::default();
         self.cred_at = None;
         self.save_credentials();
-        self.state = State::LoginLost { next_probe: now + LOGIN_PROBE_SLOW, probe: None };
+        self.state = State::LoginLost {
+            next_probe: now + LOGIN_PROBE_SLOW,
+            probe: None,
+        };
         self.failures = 0;
         self.status.login = Login::Out;
         self.status.busy = false;
@@ -265,7 +354,9 @@ impl Poller {
         }
         match &mut self.state {
             State::Idle { next } => {
-                if now >= *next { self.start_cycle(now, now_ms); }
+                if now >= *next {
+                    self.start_cycle(now, now_ms);
+                }
             }
             State::LoginLost { next_probe, probe } => {
                 // 没有 cookie 就没什么可探测的，等宿主交来
@@ -291,7 +382,9 @@ impl Poller {
         let mut to_send: Option<Step> = None;
         if let State::Running(c) = &mut self.state {
             if let Some(w) = &c.waiting {
-                if now >= w.deadline { timed_out = true; }
+                if now >= w.deadline {
+                    timed_out = true;
+                }
             } else if now >= c.gap_until
                 && let Some(step) = c.steps.pop_front()
             {
@@ -306,7 +399,11 @@ impl Poller {
             let req = self.next_req();
             let call = self.call_for(&step);
             if let State::Running(c) = &mut self.state {
-                c.waiting = Some(Waiting { req: req.clone(), step, deadline: now + REPLY_TIMEOUT });
+                c.waiting = Some(Waiting {
+                    req: req.clone(),
+                    step,
+                    deadline: now + REPLY_TIMEOUT,
+                });
             }
             net.send(&req, call.to_http(&self.cred, now_ms));
         } else if let State::Running(c) = &self.state
@@ -322,34 +419,60 @@ impl Poller {
         match step {
             Step::Whoami => Call::Whoami,
             Step::Pois => Call::Pois,
-            Step::List { platform, poi, page } => {
-                let (start, end) = match &self.state { State::Running(c) => c.window, _ => (0, 0) };
+            Step::List {
+                platform,
+                poi,
+                page,
+            } => {
+                let (start, end) = match &self.state {
+                    State::Running(c) => c.window,
+                    _ => (0, 0),
+                };
                 let body = serde_json::json!({
                     "pageNo": page, "pageSize": PAGE_SIZE, "poiId": poi,
                     "startTime": start, "endTime": end,
                     "replyType": "全部", "starType": "全部", "sourceType": "全部", "userType": "全部",
                     "timeType": "全部",
                 });
-                Call::List { platform: *platform, body: body.to_string() }
+                Call::List {
+                    platform: *platform,
+                    body: body.to_string(),
+                }
             }
         }
     }
 
     fn last_success_ms(&self) -> Option<i64> {
-        self.store.get_state("last_success").ok().flatten().and_then(|v| v.parse().ok())
+        self.store
+            .get_state("last_success")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok())
     }
 
     /// 上一次取到的门店（评价页查询用第一家）
     pub fn cached_pois(&self) -> Vec<String> {
-        self.store.get_state("pois").ok().flatten()
-            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok()).unwrap_or_default()
+        self.store
+            .get_state("pois")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .unwrap_or_default()
     }
 
     fn list_steps(&self, pois: &[String]) -> Vec<Step> {
         let mut v = Vec::new();
         for p in Platform::ALL {
-            if !self.cfg.rules.platforms.contains(&p) { continue; }
-            for poi in pois { v.push(Step::List { platform: p, poi: poi.clone(), page: 1 }); }
+            if !self.cfg.rules.platforms.contains(&p) {
+                continue;
+            }
+            for poi in pois {
+                v.push(Step::List {
+                    platform: p,
+                    poi: poi.clone(),
+                    page: 1,
+                });
+            }
         }
         v
     }
@@ -361,14 +484,32 @@ impl Poller {
             return;
         }
         let p = &self.cfg.poll;
-        let window = query_window(self.last_success_ms(), now_ms, p.overlap_minutes, p.first_run_lookback_hours);
+        let window = query_window(
+            self.last_success_ms(),
+            now_ms,
+            p.overlap_minutes,
+            p.first_run_lookback_hours,
+        );
         let initialized = self.store.get_state("initialized").ok().flatten().is_some();
         let baseline = !initialized && !self.cfg.rules.alert_existing_on_first_run;
         // 不再每轮先问 whoami：列表接口没登录时自己会说（401 / 「您尚未登录」），出了别的怪错再问。每轮少一个请求
         let mut steps = VecDeque::new();
         let pois = self.cached_pois();
-        if pois.is_empty() { steps.push_back(Step::Pois); } else { steps.extend(self.list_steps(&pois)); }
-        self.state = State::Running(Cycle { started_ms: now_ms, window, baseline, steps, waiting: None, gap_until: now, new_bad: 0, verify: None });
+        if pois.is_empty() {
+            steps.push_back(Step::Pois);
+        } else {
+            steps.extend(self.list_steps(&pois));
+        }
+        self.state = State::Running(Cycle {
+            started_ms: now_ms,
+            window,
+            baseline,
+            steps,
+            waiting: None,
+            gap_until: now,
+            new_bad: 0,
+            verify: None,
+        });
         self.status.busy = true;
         self.status.next_at = None;
         self.status.message = "正在检查…".into();
@@ -378,26 +519,40 @@ impl Poller {
         // 和浏览器一样：接口续发的 cookie 记下来
         if !r.set_cookie.is_empty() && !self.cred.is_empty() {
             let mut changed = false;
-            for l in &r.set_cookie { changed |= self.cred.apply_set_cookie(l, now_ms); }
-            if changed { self.save_credentials(); }
+            for l in &r.set_cookie {
+                changed |= self.cred.apply_set_cookie(l, now_ms);
+            }
+            if changed {
+                self.save_credentials();
+            }
         }
         // 掉线状态下的探测回音
         if let State::LoginLost { probe, .. } = &mut self.state {
             if probe.is_some() && probe.as_deref() == Some(r.req_id.as_str()) {
                 *probe = None;
-                if whoami_ok(r) { self.login_restored(now, now_ms); }
+                if whoami_ok(r) {
+                    self.login_restored(now, now_ms);
+                }
             }
             return;
         }
-        let State::Running(c) = &mut self.state else { return };
+        let State::Running(c) = &mut self.state else {
+            return;
+        };
         let Some(w) = &c.waiting else { return };
-        if r.req_id != w.req { return; }
+        if r.req_id != w.req {
+            return;
+        }
         let step = w.step.clone();
         c.waiting = None;
         c.gap_until = now + Duration::from_millis(self.rng.random_range(1000..=3000));
 
         if let Some(err) = &r.error {
-            let what = if err == "timeout" { "接口没有响应（超时）".to_string() } else { "连不上经营宝（网络错误）".to_string() };
+            let what = if err == "timeout" {
+                "接口没有响应（超时）".to_string()
+            } else {
+                "连不上经营宝（网络错误）".to_string()
+            };
             self.fail(now, now_ms, err, &what);
             return;
         }
@@ -405,12 +560,20 @@ impl Poller {
         let body = r.body.as_str();
         match step {
             Step::Whoami => {
-                if !whoami_ok(r) { self.enter_login_lost(now, now_ms); return; }
+                if !whoami_ok(r) {
+                    self.enter_login_lost(now, now_ms);
+                    return;
+                }
                 self.status.login = Login::In;
                 self.settle_login_lost();
                 // 登录还在：刚才那个错就是接口本身的问题
-                let pending = match &mut self.state { State::Running(c) => c.verify.take(), _ => None };
-                if let Some((kind, detail)) = pending { self.fail(now, now_ms, &kind, &detail); }
+                let pending = match &mut self.state {
+                    State::Running(c) => c.verify.take(),
+                    _ => None,
+                };
+                if let Some((kind, detail)) = pending {
+                    self.fail(now, now_ms, &kind, &detail);
+                }
             }
             Step::Pois => {
                 let pois = extract_pois(body);
@@ -418,50 +581,101 @@ impl Poller {
                     self.step_failed(now, now_ms, status, body, "pois", "没取到门店列表".into());
                     return;
                 }
-                let _ = self.store.set_state("pois", &serde_json::to_string(&pois).unwrap_or_default());
+                let _ = self
+                    .store
+                    .set_state("pois", &serde_json::to_string(&pois).unwrap_or_default());
                 let steps = self.list_steps(&pois);
-                if let State::Running(c) = &mut self.state { c.steps.extend(steps); }
+                if let State::Running(c) = &mut self.state {
+                    c.steps.extend(steps);
+                }
             }
-            Step::List { platform, poi, page: pno } => {
+            Step::List {
+                platform,
+                poi,
+                page: pno,
+            } => {
                 if status != 200 {
-                    self.step_failed(now, now_ms, status, body, "http", format!("{} 评价接口返回 HTTP {status}", platform.label()));
+                    self.step_failed(
+                        now,
+                        now_ms,
+                        status,
+                        body,
+                        "http",
+                        format!("{} 评价接口返回 HTTP {status}", platform.label()),
+                    );
                     return;
                 }
                 let parsed = match parse_list(platform, body) {
                     Ok(p) => p,
-                    Err(e) => { self.step_failed(now, now_ms, status, body, "shape", format!("{} 评价接口：{e}", platform.label())); return; }
+                    Err(e) => {
+                        self.step_failed(
+                            now,
+                            now_ms,
+                            status,
+                            body,
+                            "shape",
+                            format!("{} 评价接口：{e}", platform.label()),
+                        );
+                        return;
+                    }
                 };
                 // 拿到了正常数据，登录当然还在（掉线后恢复的「已恢复」也在这里补发）
                 self.status.login = Login::In;
                 self.settle_login_lost();
                 let rules = self.cfg.rules();
                 let ids = self.disp.ids();
-                let State::Running(c) = &mut self.state else { return };
-                match self.store.ingest(&parsed.reviews, &rules, &ids, c.baseline, now_ms) {
-                    Ok(fresh) => { if !c.baseline { c.new_bad += fresh.len() as u32; } }
+                let State::Running(c) = &mut self.state else {
+                    return;
+                };
+                match self
+                    .store
+                    .ingest(&parsed.reviews, &rules, &ids, c.baseline, now_ms)
+                {
+                    Ok(fresh) => {
+                        if !c.baseline {
+                            c.new_bad += fresh.len() as u32;
+                        }
+                    }
                     Err(e) => tracing::error!("入库失败: {e:#}"),
                 }
                 self.list_dirty = true;
-                if pno * PAGE_SIZE < parsed.total && pno < self.cfg.poll.max_pages && !parsed.reviews.is_empty() {
-                    c.steps.push_front(Step::List { platform, poi, page: pno + 1 });
+                if pno * PAGE_SIZE < parsed.total
+                    && pno < self.cfg.poll.max_pages
+                    && !parsed.reviews.is_empty()
+                {
+                    c.steps.push_front(Step::List {
+                        platform,
+                        poi,
+                        page: pno + 1,
+                    });
                 }
             }
         }
     }
 
     fn finish_ok(&mut self, now: Instant, now_ms: i64) {
-        let State::Running(c) = &self.state else { return };
+        let State::Running(c) = &self.state else {
+            return;
+        };
         let (started, new_bad, baseline) = (c.started_ms, c.new_bad, c.baseline);
         let _ = self.store.set_state("last_success", &started.to_string());
         let _ = self.store.set_state("initialized", "1");
         self.failures = 0;
         self.status.login = Login::In;
         self.status.last_ok = Local.timestamp_millis_opt(now_ms).single();
-        self.status.message = if baseline { "首次检查完成（已有评价只入列表，不提醒）".into() }
-                              else if new_bad > 0 { format!("检查完成：发现 {new_bad} 条新差评") }
-                              else { "检查完成：没有新差评".into() };
+        self.status.message = if baseline {
+            "首次检查完成（已有评价只入列表，不提醒）".into()
+        } else if new_bad > 0 {
+            format!("检查完成：发现 {new_bad} 条新差评")
+        } else {
+            "检查完成：没有新差评".into()
+        };
         self.flush(now, now_ms);
-        let d = next_delay(self.cfg.poll.interval_minutes, self.cfg.poll.jitter_percent, &mut self.rng);
+        let d = next_delay(
+            self.cfg.poll.interval_minutes,
+            self.cfg.poll.jitter_percent,
+            &mut self.rng,
+        );
         self.schedule_next(now, d);
     }
 
@@ -477,11 +691,20 @@ impl Poller {
         self.status.message = format!("检查失败：{detail}");
         if self.failures >= API_ALERT_AFTER {
             let k = format!("apierr:{kind}");
-            let last: i64 = self.store.get_state(&k).ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let last: i64 = self
+                .store
+                .get_state(&k)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             if now_ms - last >= API_ALERT_DEDUPE_MS {
                 let _ = self.store.set_state(&k, &now_ms.to_string());
-                self.disp.system(&Alert::system(AlertKind::ApiError, "差评监控：检查连续失败",
-                    format!("{detail}。接口可能有变化，请打开程序看看。")));
+                self.disp.system(&Alert::system(
+                    AlertKind::ApiError,
+                    "差评监控：检查连续失败",
+                    format!("{detail}。接口可能有变化，请打开程序看看。"),
+                ));
             }
         }
         self.schedule_next(now, backoff(self.failures, self.cfg.poll.interval_minutes));
@@ -489,7 +712,15 @@ impl Poller {
 
     /// 门店 / 列表接口没给出正常数据。明说没登录（401、303）就是掉线；
     /// 别的错（比如会话过期被跳到一个 HTML 页面）先问一次 whoami，登录还在才按接口出错算。
-    fn step_failed(&mut self, now: Instant, now_ms: i64, status: u16, body: &str, kind: &str, detail: String) {
+    fn step_failed(
+        &mut self,
+        now: Instant,
+        now_ms: i64,
+        status: u16,
+        body: &str,
+        kind: &str,
+        detail: String,
+    ) {
         if is_login_lost(Some(status), body) {
             self.enter_login_lost(now, now_ms);
             return;
@@ -504,24 +735,37 @@ impl Poller {
     }
 
     fn enter_login_lost(&mut self, now: Instant, now_ms: i64) {
-        if matches!(self.state, State::LoginLost { .. }) { return; }
+        if matches!(self.state, State::LoginLost { .. }) {
+            return;
+        }
         let was = self.status.login;
         let every = self.probe_every(now);
-        self.state = State::LoginLost { next_probe: now + every, probe: None };
+        self.state = State::LoginLost {
+            next_probe: now + every,
+            probe: None,
+        };
         self.status.login = Login::Out;
         self.status.busy = false;
         self.status.next_at = None;
         self.status.message = "需要登录：请打开程序登录经营宝（滑块请手动拖）".into();
         self.attention = true;
         // 一次掉线只提醒一次：标记存库里，程序被系统杀掉重启也不会再弹（手机上很常见）
-        let notified = self.store.get_state(LOGIN_LOST_KEY).ok().flatten().is_some_and(|v| !v.is_empty());
+        let notified = self
+            .store
+            .get_state(LOGIN_LOST_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.is_empty());
         // 从没成功检查过（刚装好、还没登录过）：本来就要登录，不算「登录失效」，不提醒
         let ever = self.store.get_state("initialized").ok().flatten().is_some();
         // 手上根本没有 cookie（升级后第一次、刚退出登录）：也不是掉线
         if was != Login::Out && !notified && ever && !self.cred.is_empty() {
             let _ = self.store.set_state(LOGIN_LOST_KEY, &now_ms.to_string());
-            self.disp.system(&Alert::system(AlertKind::LoginLost, "差评监控：需要重新登录",
-                "后台登录已失效，监控已暂停。请打开程序登录。"));
+            self.disp.system(&Alert::system(
+                AlertKind::LoginLost,
+                "差评监控：需要重新登录",
+                "后台登录已失效，监控已暂停。请打开程序登录。",
+            ));
         }
     }
 
@@ -537,18 +781,37 @@ impl Poller {
     /// 确认已登录：清掉「已提醒掉线」的标记，下次掉线才会再提醒。
     /// 只有发过「需要重新登录」才发「已恢复」，两条成对出现——包括掉线后程序被杀、重启时已经登录好了的情况。
     fn settle_login_lost(&mut self) {
-        let notified = self.store.get_state(LOGIN_LOST_KEY).ok().flatten().is_some_and(|v| !v.is_empty());
-        if !notified { return; }
-        let manual = self.store.get_state(LOGIN_LOST_KEY).ok().flatten().as_deref() == Some(MANUAL_LOGOUT);
+        let notified = self
+            .store
+            .get_state(LOGIN_LOST_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.is_empty());
+        if !notified {
+            return;
+        }
+        let manual = self
+            .store
+            .get_state(LOGIN_LOST_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(MANUAL_LOGOUT);
         let _ = self.store.set_state(LOGIN_LOST_KEY, "");
         if !manual && self.store.get_state("initialized").ok().flatten().is_some() {
-            self.disp.system(&Alert::system(AlertKind::LoginRestored, "差评监控：已恢复", "登录成功，监控已恢复，正在补查掉线期间的评价。"));
+            self.disp.system(&Alert::system(
+                AlertKind::LoginRestored,
+                "差评监控：已恢复",
+                "登录成功，监控已恢复，正在补查掉线期间的评价。",
+            ));
         }
     }
 
     fn flush(&mut self, now: Instant, now_ms: i64) {
         self.last_flush = now;
-        if let Err(e) = self.disp.flush(&mut self.store, now_ms) { tracing::error!("推送出错: {e:#}"); }
+        if let Err(e) = self.disp.flush(&mut self.store, now_ms) {
+            tracing::error!("推送出错: {e:#}");
+        }
     }
 }
 
@@ -557,14 +820,26 @@ impl Poller {
 /// 登录失效时接口会跳转到登录页（拿到的是 HTML）或返回错误码，都判为没登录。
 #[must_use]
 pub fn whoami_ok(r: &HttpReply) -> bool {
-    if r.error.is_some() || r.status != Some(200) { return false; }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&r.body) else { return false };
+    if r.error.is_some() || r.status != Some(200) {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&r.body) else {
+        return false;
+    };
     let code_bad = ["code", "status"].iter().any(|k| {
-        v.get(*k).and_then(|c| c.as_i64()).is_some_and(|c| c != 0 && c != 200)
+        v.get(*k)
+            .and_then(|c| c.as_i64())
+            .is_some_and(|c| c != 0 && c != 200)
     });
-    let user = v.get("user").or_else(|| v.get("data").and_then(|d| d.get("user"))).or_else(|| v.get("data"));
+    let user = v
+        .get("user")
+        .or_else(|| v.get("data").and_then(|d| d.get("user")))
+        .or_else(|| v.get("data"));
     let has_user = user.is_some_and(|u| {
-        u.is_object() && ["login", "id", "userId", "accountName"].iter().any(|k| u.get(*k).is_some_and(|x| !x.is_null()))
+        u.is_object()
+            && ["login", "id", "userId", "accountName"]
+                .iter()
+                .any(|k| u.get(*k).is_some_and(|x| !x.is_null()))
     });
     !code_bad && has_user
 }
@@ -577,9 +852,17 @@ pub fn extract_pois(body: &str) -> Vec<String> {
             serde_json::Value::Object(m) => {
                 for (k, x) in m {
                     if k == "poiId" || k == "poiIdStr" {
-                        let id = match x { serde_json::Value::Number(n) => n.to_string(), serde_json::Value::String(s) => s.clone(), _ => String::new() };
-                        if !id.is_empty() && id != "0" && !out.contains(&id) { out.push(id); }
-                    } else { walk(x, out); }
+                        let id = match x {
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::String(s) => s.clone(),
+                            _ => String::new(),
+                        };
+                        if !id.is_empty() && id != "0" && !out.contains(&id) {
+                            out.push(id);
+                        }
+                    } else {
+                        walk(x, out);
+                    }
                 }
             }
             serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
@@ -587,7 +870,9 @@ pub fn extract_pois(body: &str) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    if let Ok(v) = serde_json::from_str(body) { walk(&v, &mut out); }
+    if let Ok(v) = serde_json::from_str(body) {
+        walk(&v, &mut out);
+    }
     out
 }
 
@@ -599,75 +884,142 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    struct FakeNet { sent: RefCell<Vec<(String, HttpRequest)>> }
+    struct FakeNet {
+        sent: RefCell<Vec<(String, HttpRequest)>>,
+    }
     impl Transport for FakeNet {
-        fn send(&self, req_id: &str, req: HttpRequest) { self.sent.borrow_mut().push((req_id.into(), req)); }
+        fn send(&self, req_id: &str, req: HttpRequest) {
+            self.sent.borrow_mut().push((req_id.into(), req));
+        }
     }
     impl FakeNet {
-        fn last(&self) -> (String, HttpRequest) { self.sent.borrow().last().cloned().unwrap() }
-        fn n(&self) -> usize { self.sent.borrow().len() }
+        fn last(&self) -> (String, HttpRequest) {
+            self.sent.borrow().last().cloned().unwrap()
+        }
+        fn n(&self) -> usize {
+            self.sent.borrow().len()
+        }
         /// 最后一个请求是哪个接口
         fn api(&self) -> &'static str {
             let u = self.last().1.url;
-            if u.contains("getUserInfo") { "whoami" } else if u.contains("getCityPoiListSimple") { "poi" }
-            else if u.contains("queryMTFeedback") { "mt" } else if u.contains("queryDPFeedback") { "dp" } else { "?" }
+            if u.contains("getUserInfo") {
+                "whoami"
+            } else if u.contains("getCityPoiListSimple") {
+                "poi"
+            } else if u.contains("queryMTFeedback") {
+                "mt"
+            } else if u.contains("queryDPFeedback") {
+                "dp"
+            } else {
+                "?"
+            }
         }
     }
 
     struct Rec(Arc<Mutex<Vec<Alert>>>);
     impl Notifier for Rec {
-        fn id(&self) -> &'static str { "toast" }
-        fn send(&self, a: &Alert) -> anyhow::Result<()> { self.0.lock().unwrap().push(a.clone()); Ok(()) }
+        fn id(&self) -> &'static str {
+            "toast"
+        }
+        fn send(&self, a: &Alert) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(a.clone());
+            Ok(())
+        }
     }
 
     const MT: &str = include_str!("../tests/fixtures/mt_list.json");
     const DP: &str = include_str!("../tests/fixtures/dp_list.json");
     // 实测的 getUserInfo 已登录响应
     const WHO: &str = r#"{"user":{"id":100000001,"login":"demo_sub","bizacctid":100000001,"aclUserID":null,"userId":100000001}}"#;
-    const POIS: &str = r#"{"data":{"data":[{"cityName":"武汉","poiList":[{"poiId":10000001,"poiName":"店"}]}]}}"#;
+    const POIS: &str =
+        r#"{"data":{"data":[{"cityName":"武汉","poiList":[{"poiId":10000001,"poiName":"店"}]}]}}"#;
     /// 登录失效时 whoami 被跳到登录页
     const LOGIN_HTML: &str = "<!doctype html><title>登录</title>";
     const COOKIE: &str = "com.sankuai.meishi.fe.kdb-bsid=abc; _lxsdk=1";
 
     fn reply(req: &str, body: &str) -> HttpReply {
-        HttpReply { req_id: req.into(), status: Some(200), body: body.into(), ..Default::default() }
+        HttpReply {
+            req_id: req.into(),
+            status: Some(200),
+            body: body.into(),
+            ..Default::default()
+        }
     }
 
-    struct H { p: Poller, net: FakeNet, t: Instant, ms: i64, alerts: Arc<Mutex<Vec<Alert>>> }
+    struct H {
+        p: Poller,
+        net: FakeNet,
+        t: Instant,
+        ms: i64,
+        alerts: Arc<Mutex<Vec<Alert>>>,
+    }
     impl H {
         fn with_store(store: Store, alerts: Arc<Mutex<Vec<Alert>>>) -> H {
             let t = Instant::now();
             let disp = Dispatcher::new(vec![Box::new(Rec(alerts.clone()))]);
-            H { p: Poller::new(Config::default(), store, disp, t), net: FakeNet::default(), t, ms: 1_794_400_000_000, alerts }
+            H {
+                p: Poller::new(Config::default(), store, disp, t),
+                net: FakeNet::default(),
+                t,
+                ms: 1_794_400_000_000,
+                alerts,
+            }
         }
         /// 已经登录过（有 cookie）
         fn new() -> H {
-            let mut h = H::with_store(Store::open_in_memory().unwrap(), Arc::new(Mutex::new(vec![])));
+            let mut h = H::with_store(
+                Store::open_in_memory().unwrap(),
+                Arc::new(Mutex::new(vec![])),
+            );
             assert!(h.p.set_credentials(COOKIE, "UA/1", h.t));
             h
         }
-        fn adv(&mut self, s: u64) { self.t += Duration::from_secs(s); self.ms += s as i64 * 1000; self.p.tick(&self.net, self.t, self.ms); }
-        fn feed(&mut self, r: HttpReply) { self.p.on_reply(&r, self.t, self.ms); }
+        fn adv(&mut self, s: u64) {
+            self.t += Duration::from_secs(s);
+            self.ms += s as i64 * 1000;
+            self.p.tick(&self.net, self.t, self.ms);
+        }
+        fn feed(&mut self, r: HttpReply) {
+            self.p.on_reply(&r, self.t, self.ms);
+        }
         /// 回应最后一个请求，再走 4 秒
-        fn answer(&mut self, body: &str) { let (r, _) = self.net.last(); self.feed(reply(&r, body)); self.adv(4); }
-        fn titles(&self) -> Vec<String> { self.alerts.lock().unwrap().iter().map(|a| a.title.clone()).collect() }
+        fn answer(&mut self, body: &str) {
+            let (r, _) = self.net.last();
+            self.feed(reply(&r, body));
+            self.adv(4);
+        }
+        fn titles(&self) -> Vec<String> {
+            self.alerts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|a| a.title.clone())
+                .collect()
+        }
         /// 回应最后一个请求一个 HTTP 状态码（正文为空），再走 4 秒
         fn answer_status(&mut self, code: u16) {
             let (r, _) = self.net.last();
-            self.feed(HttpReply { status: Some(code), ..reply(&r, "") });
+            self.feed(HttpReply {
+                status: Some(code),
+                ..reply(&r, "")
+            });
             self.adv(4);
         }
         /// 会话失效：接口全被跳到登录页（拿到 HTML）。列表 / 门店出错后会补问 whoami，也是 HTML → 掉线
         fn lose(&mut self) {
             for _ in 0..2 {
-                if self.p.status.login == Login::Out { return; }
+                if self.p.status.login == Login::Out {
+                    return;
+                }
                 self.answer(LOGIN_HTML);
             }
             assert_eq!(self.p.status.login, Login::Out);
         }
         fn full_cycle(&mut self, mt: &str, dp: &str) {
             assert_ne!(self.net.api(), "whoami", "正常一轮不问 whoami");
-            if self.net.api() == "poi" { self.answer(POIS); }
+            if self.net.api() == "poi" {
+                self.answer(POIS);
+            }
             assert_eq!(self.net.api(), "mt");
             self.answer(mt);
             assert_eq!(self.net.api(), "dp");
@@ -682,7 +1034,10 @@ mod tests {
     }
 
     fn header<'a>(r: &'a HttpRequest, k: &str) -> Option<&'a str> {
-        r.headers.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str())
+        r.headers
+            .iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, v)| v.as_str())
     }
 
     #[test]
@@ -691,8 +1046,17 @@ mod tests {
         h.adv(4);
         let (_, w) = h.net.last();
         assert_eq!(w.method, "GET");
-        assert_eq!(w.url, format!("{BASE}/emis/gw/rpc/TFeedbackListNewService/getCityPoiListSimple?_tm={}", h.ms));
-        assert_eq!(header(&w, "Cookie"), Some("_lxsdk=1; com.sankuai.meishi.fe.kdb-bsid=abc"));
+        assert_eq!(
+            w.url,
+            format!(
+                "{BASE}/emis/gw/rpc/TFeedbackListNewService/getCityPoiListSimple?_tm={}",
+                h.ms
+            )
+        );
+        assert_eq!(
+            header(&w, "Cookie"),
+            Some("_lxsdk=1; com.sankuai.meishi.fe.kdb-bsid=abc")
+        );
         assert_eq!(header(&w, "User-Agent"), Some("UA/1"));
         assert_eq!(header(&w, "Referer"), Some(REFERER));
         assert_eq!(header(&w, "Content-Type"), None);
@@ -712,7 +1076,11 @@ mod tests {
         assert!(h.titles().is_empty(), "首次只做基线：{:?}", h.titles());
         assert_eq!(h.p.status.login, Login::In);
         assert!(!h.p.status.busy);
-        assert_eq!(h.p.store.recent(100, true).unwrap().len(), 4, "mt 3 条差评 + dp 1 条（2.5）");
+        assert_eq!(
+            h.p.store.recent(100, true).unwrap().len(),
+            4,
+            "mt 3 条差评 + dp 1 条（2.5）"
+        );
 
         // 第二轮：点评多了一条 1 星
         h.adv(13 * 60);
@@ -757,7 +1125,10 @@ mod tests {
     #[test]
     fn without_credentials_waits_silently_then_starts() {
         // 新装 / 升级后第一次：没有 cookie → 直接等登录，不发请求、不提醒（哪怕以前成功检查过）
-        let mut h = H::with_store(Store::open_in_memory().unwrap(), Arc::new(Mutex::new(vec![])));
+        let mut h = H::with_store(
+            Store::open_in_memory().unwrap(),
+            Arc::new(Mutex::new(vec![])),
+        );
         let _ = h.p.store.set_state("initialized", "1");
         h.adv(4);
         assert_eq!(h.p.status.login, Login::Out);
@@ -794,21 +1165,38 @@ mod tests {
         assert_eq!(h.titles(), vec!["差评监控：需要重新登录".to_string()]);
         // 掉线期间只探测 whoami，而且慢慢来
         let n = h.net.n();
-        for _ in 0..60 { h.adv(60); }
+        for _ in 0..60 {
+            h.adv(60);
+        }
         let probes = h.net.sent.borrow()[n..].to_vec();
         assert!(probes.iter().all(|(_, r)| r.url.contains("getUserInfo")));
-        assert!((10..=13).contains(&probes.len()), "一小时约 12 次（5 分钟一次）：{}", probes.len());
+        assert!(
+            (10..=13).contains(&probes.len()),
+            "一小时约 12 次（5 分钟一次）：{}",
+            probes.len()
+        );
         // 用户重新登录，宿主交来新 cookie → 马上探测 → 恢复并立即检查
         h.p.set_credentials("com.sankuai.meishi.fe.kdb-bsid=new", "", h.t);
         h.adv(1);
         assert_eq!(h.net.api(), "whoami");
-        assert_eq!(header(&h.net.last().1, "Cookie"), Some("com.sankuai.meishi.fe.kdb-bsid=new"));
-        assert_eq!(header(&h.net.last().1, "User-Agent"), Some("UA/1"), "没给新 UA 就沿用旧的");
+        assert_eq!(
+            header(&h.net.last().1, "Cookie"),
+            Some("com.sankuai.meishi.fe.kdb-bsid=new")
+        );
+        assert_eq!(
+            header(&h.net.last().1, "User-Agent"),
+            Some("UA/1"),
+            "没给新 UA 就沿用旧的"
+        );
         h.answer(WHO);
         assert_eq!(h.p.status.login, Login::In);
         assert!(h.titles().contains(&"差评监控：已恢复".to_string()));
         h.adv(3);
-        assert_eq!(h.net.api(), "poi", "恢复后马上开始新一轮（会话变了，先重新取门店）");
+        assert_eq!(
+            h.net.api(),
+            "poi",
+            "恢复后马上开始新一轮（会话变了，先重新取门店）"
+        );
         assert!(h.p.status.busy);
     }
 
@@ -874,8 +1262,21 @@ mod tests {
         assert_eq!(h.p.status.login, Login::In);
         h.adv(13 * 60);
         h.lose();
-        let titles: Vec<String> = alerts.lock().unwrap().iter().map(|a| a.title.clone()).filter(|t| t.starts_with("差评监控")).collect();
-        assert_eq!(titles, ["差评监控：需要重新登录", "差评监控：已恢复", "差评监控：需要重新登录"]);
+        let titles: Vec<String> = alerts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.title.clone())
+            .filter(|t| t.starts_with("差评监控"))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "差评监控：需要重新登录",
+                "差评监控：已恢复",
+                "差评监控：需要重新登录"
+            ]
+        );
     }
 
     #[test]
@@ -896,7 +1297,10 @@ mod tests {
         let mut h = H::with_store(Store::open(&db).unwrap(), alerts.clone());
         assert!(!h.p.has_credentials(), "退出后库里的 cookie 也清掉了");
         h.adv(4);
-        assert!(alerts.lock().unwrap().is_empty(), "主动退出不提醒，重启后也不提醒");
+        assert!(
+            alerts.lock().unwrap().is_empty(),
+            "主动退出不提醒，重启后也不提醒"
+        );
 
         h.p.set_credentials(COOKIE, "UA", h.t);
         h.adv(1);
@@ -906,7 +1310,12 @@ mod tests {
 
         h.adv(1);
         h.lose();
-        let titles: Vec<String> = alerts.lock().unwrap().iter().map(|a| a.title.clone()).collect();
+        let titles: Vec<String> = alerts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.title.clone())
+            .collect();
         assert_eq!(titles, ["差评监控：需要重新登录"]);
     }
 
@@ -956,7 +1365,11 @@ mod tests {
         assert!(h.p.cached_pois().is_empty());
         h.adv(1);
         assert_eq!(h.net.api(), "poi");
-        assert!(header(&h.net.last().1, "Cookie").unwrap().contains("bsid=other"));
+        assert!(
+            header(&h.net.last().1, "Cookie")
+                .unwrap()
+                .contains("bsid=other")
+        );
     }
 
     #[test]
@@ -979,13 +1392,29 @@ mod tests {
         h.p.set_credentials(COOKIE, "UA", h.t);
         h.adv(4);
         let (r, _) = h.net.last();
-        h.feed(HttpReply { set_cookie: vec!["_lxsdk=2; Path=/".into(), "fresh=1; Max-Age=86400".into()], ..reply(&r, POIS) });
+        h.feed(HttpReply {
+            set_cookie: vec!["_lxsdk=2; Path=/".into(), "fresh=1; Max-Age=86400".into()],
+            ..reply(&r, POIS)
+        });
         h.adv(4);
-        assert_eq!(header(&h.net.last().1, "Cookie"), Some("_lxsdk=2; com.sankuai.meishi.fe.kdb-bsid=abc; fresh=1"));
+        assert_eq!(
+            header(&h.net.last().1, "Cookie"),
+            Some("_lxsdk=2; com.sankuai.meishi.fe.kdb-bsid=abc; fresh=1")
+        );
         drop(h);
         let h = H::with_store(Store::open(&db).unwrap(), alerts);
-        assert!(h.p.cred.header().contains("fresh=1"), "续发的 cookie 存进了库");
-        assert!(!h.p.store.get_state(CRED_KEY).unwrap().unwrap().contains("bsid"), "库里不是明文（Windows 上）或至少是编码过的");
+        assert!(
+            h.p.cred.header().contains("fresh=1"),
+            "续发的 cookie 存进了库"
+        );
+        assert!(
+            !h.p.store
+                .get_state(CRED_KEY)
+                .unwrap()
+                .unwrap()
+                .contains("bsid"),
+            "库里不是明文（Windows 上）或至少是编码过的"
+        );
     }
 
     #[test]
@@ -1001,7 +1430,11 @@ mod tests {
         }
         assert_eq!(h.titles(), vec!["差评监控：检查连续失败".to_string()]);
         // 6 小时内同类错误不重复提醒
-        for _ in 0..3 { h.adv(25); h.p.check_now(h.t); h.adv(1); }
+        for _ in 0..3 {
+            h.adv(25);
+            h.p.check_now(h.t);
+            h.adv(1);
+        }
         assert_eq!(h.titles().len(), 1);
     }
 
@@ -1010,7 +1443,11 @@ mod tests {
         let mut h = H::new();
         h.adv(4);
         let (r, _) = h.net.last();
-        h.feed(HttpReply { req_id: r, error: Some("network".into()), ..Default::default() });
+        h.feed(HttpReply {
+            req_id: r,
+            error: Some("network".into()),
+            ..Default::default()
+        });
         assert!(h.p.status.message.contains("网络"));
         assert_ne!(h.p.status.login, Login::Out, "断网不等于掉线");
         assert!(!h.p.status.busy);
@@ -1043,13 +1480,22 @@ mod tests {
     #[test]
     fn whoami_and_pois_parsing() {
         assert!(whoami_ok(&reply("x", WHO)));
-        assert!(whoami_ok(&reply("x", r#"{"data":{"accountName":"a"},"code":0}"#)));
+        assert!(whoami_ok(&reply(
+            "x",
+            r#"{"data":{"accountName":"a"},"code":0}"#
+        )));
         assert!(!whoami_ok(&reply("x", r#"{"code":401,"data":null}"#)));
         assert!(!whoami_ok(&reply("x", r#"{"user":null}"#)));
         assert!(!whoami_ok(&reply("x", r#"{"user":{}}"#)));
         assert!(!whoami_ok(&reply("x", LOGIN_HTML)));
-        assert!(!whoami_ok(&HttpReply { status: Some(302), ..reply("x", WHO) }));
+        assert!(!whoami_ok(&HttpReply {
+            status: Some(302),
+            ..reply("x", WHO)
+        }));
         assert_eq!(extract_pois(POIS), vec!["10000001".to_string()]);
-        assert_eq!(extract_pois(r#"{"a":[{"poiIdStr":"1"},{"poiId":1},{"poiId":2}]}"#), vec!["1".to_string(), "2".to_string()]);
+        assert_eq!(
+            extract_pois(r#"{"a":[{"poiIdStr":"1"},{"poiId":1},{"poiId":2}]}"#),
+            vec!["1".to_string(), "2".to_string()]
+        );
     }
 }

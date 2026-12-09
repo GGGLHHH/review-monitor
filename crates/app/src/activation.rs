@@ -9,7 +9,7 @@ use rm_core::activate::SCHEME;
 use std::path::{Path, PathBuf};
 use std::{env, fs, ptr};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND};
-use windows_sys::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 
 pub const APP_ID: &str = "ReviewMonitor.App";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
@@ -42,7 +42,10 @@ fn set_str(subkey: &str, name: Option<&str>, value: &str) -> anyhow::Result<()> 
 pub fn register(data_root: &Path) -> bool {
     let exe = match env::current_exe() {
         Ok(p) => p,
-        Err(e) => { tracing::warn!("拿不到 exe 路径，点通知跳转不可用: {e}"); return false; }
+        Err(e) => {
+            tracing::warn!("拿不到 exe 路径，点通知跳转不可用: {e}");
+            return false;
+        }
     };
     let exe = exe.display().to_string();
     let scheme = SCHEME;
@@ -50,15 +53,27 @@ pub fn register(data_root: &Path) -> bool {
     let proto = (|| -> anyhow::Result<()> {
         set_str(&base, None, "URL:差评监控")?;
         set_str(&base, Some("URL Protocol"), "")?;
-        set_str(&format!(r"{base}\DefaultIcon"), None, &format!("\"{exe}\",0"))?;
-        set_str(&format!(r"{base}\shell\open\command"), None, &format!("\"{exe}\" \"%1\""))?;
+        set_str(
+            &format!(r"{base}\DefaultIcon"),
+            None,
+            &format!("\"{exe}\",0"),
+        )?;
+        set_str(
+            &format!(r"{base}\shell\open\command"),
+            None,
+            &format!("\"{exe}\" \"%1\""),
+        )?;
         Ok(())
     })();
-    if let Err(e) = &proto { tracing::warn!("注册 {scheme}:// 协议失败，点通知不会跳转: {e:#}"); }
+    if let Err(e) = &proto {
+        tracing::warn!("注册 {scheme}:// 协议失败，点通知不会跳转: {e:#}");
+    }
 
     let icon = data_root.join("icon.png");
     let aumid = (|| -> anyhow::Result<()> {
-        if fs::read(&icon).ok().as_deref() != Some(ICON_PNG) { fs::write(&icon, ICON_PNG)?; }
+        if fs::read(&icon).ok().as_deref() != Some(ICON_PNG) {
+            fs::write(&icon, ICON_PNG)?;
+        }
         let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
         set_str(&key, Some("DisplayName"), "差评监控")?;
         set_str(&key, Some("IconUri"), &icon.display().to_string())?;
@@ -66,7 +81,10 @@ pub fn register(data_root: &Path) -> bool {
     })();
     match aumid {
         Ok(()) => true,
-        Err(e) => { tracing::warn!("注册通知应用 ID 失败，改用 PowerShell 的: {e:#}"); false }
+        Err(e) => {
+            tracing::warn!("注册通知应用 ID 失败，改用 PowerShell 的: {e:#}");
+            false
+        }
     }
 }
 
@@ -76,7 +94,7 @@ fn mailbox(data_root: &Path) -> PathBuf {
 
 /// 第二个实例：把链接交给正在运行的实例。先放行它抢前台，否则窗口只会在任务栏闪。
 pub fn forward(data_root: &Path, uri: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
     // SAFETY: 只传常量，不涉及内存
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     let tmp = data_root.join("activate.txt.tmp");
