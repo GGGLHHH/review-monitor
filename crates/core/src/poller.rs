@@ -50,6 +50,7 @@ pub enum Call {
 
 impl Call {
     /// 拼成 HTTP 请求。`_tm` 和页面里的请求一样带毫秒时间戳。
+    #[must_use]
     pub fn to_http(&self, cred: &Credentials, now_ms: i64) -> HttpRequest {
         let (method, path, body) = match self {
             Call::Whoami => ("GET", "/emis/gw/account/biz/getUserInfo", None),
@@ -554,6 +555,7 @@ impl Poller {
 /// getUserInfo 是否表示已登录。实测已登录时返回
 /// `{"user":{"id":100000001,"login":"demo_sub",...}}`；兼容 `data` 包一层的格式。
 /// 登录失效时接口会跳转到登录页（拿到的是 HTML）或返回错误码，都判为没登录。
+#[must_use]
 pub fn whoami_ok(r: &HttpReply) -> bool {
     if r.error.is_some() || r.status != Some(200) { return false; }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&r.body) else { return false };
@@ -568,6 +570,7 @@ pub fn whoami_ok(r: &HttpReply) -> bool {
 }
 
 /// 从 getCityPoiListSimple 响应里递归收集门店 ID（poiId / poiIdStr）
+#[must_use]
 pub fn extract_pois(body: &str) -> Vec<String> {
     fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {

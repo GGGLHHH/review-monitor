@@ -17,6 +17,7 @@ pub enum Activation {
 }
 
 impl Activation {
+    #[must_use]
     pub fn uri(&self) -> String {
         match self {
             Activation::Open => format!("{SCHEME}://open"),
@@ -28,6 +29,7 @@ impl Activation {
     }
 
     /// 对应的去重键（`dp:123`），只有 Review 有
+    #[must_use]
     pub fn review_key(&self) -> Option<String> {
         match self {
             Activation::Review { platform, feedback_id } => Some(format!("{}:{feedback_id}", platform.key_prefix())),
@@ -37,6 +39,7 @@ impl Activation {
 }
 
 /// `dp:3550718756` → (点评, 3550718756)
+#[must_use]
 pub fn split_key(key: &str) -> Option<(Platform, i64)> {
     let (p, id) = key.split_once(':')?;
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { return None; }
@@ -55,6 +58,7 @@ pub fn for_alert(a: &Alert) -> Activation {
 }
 
 /// 解析命令行里的链接。不是本程序的链接返回 None；是本程序的但看不懂，按 Open 处理。
+#[must_use]
 pub fn parse(arg: &str) -> Option<Activation> {
     let arg = arg.trim().trim_matches('"');
     let (scheme, rest) = arg.split_once(':')?;

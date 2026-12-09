@@ -11,12 +11,14 @@ pub fn next_delay(interval_min: u32, jitter_pct: u32, rng: &mut impl Rng) -> Dur
 }
 
 /// 连续失败 n 次后的等待：min(interval × 2^n, 60 分钟)
+#[must_use]
 pub fn backoff(consecutive_failures: u32, interval_min: u32) -> Duration {
     let mins = (interval_min as u64).saturating_mul(1u64 << consecutive_failures.min(10));
     Duration::from_secs(mins.min(60) * 60)
 }
 
 /// 本轮查询窗口 [start_ms, end_ms]
+#[must_use]
 pub fn query_window(last_success_ms: Option<i64>, now_ms: i64, overlap_min: u32, first_lookback_h: u32) -> (i64, i64) {
     let start = match last_success_ms {
         Some(t) => t.min(now_ms) - overlap_min as i64 * 60_000,

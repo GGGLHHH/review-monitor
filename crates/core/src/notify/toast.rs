@@ -20,6 +20,7 @@ pub fn set_app_id(id: &str) {
 }
 
 /// 系统认不认这个应用 ID（注册表里登记过、用户没关掉它的通知）
+#[must_use]
 pub fn app_id_enabled(id: &str) -> bool {
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))
         .and_then(|n| n.Setting())
@@ -41,6 +42,7 @@ fn esc(s: &str) -> String {
 }
 
 /// 通知内容（ToastGeneric 模板）
+#[must_use]
 pub fn toast_xml(a: &Alert) -> String {
     let launch = activate::for_alert(a).uri();
     format!(

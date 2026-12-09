@@ -39,10 +39,12 @@ pub trait Notifier: Send + Sync {
 const BODY_CHARS: usize = 80;
 
 /// 星级显示：整数不带小数（1★），半星保留一位（2.5★）
+#[must_use]
 pub fn fmt_star(s: f32) -> String {
     if (s - s.round()).abs() < 1e-3 { format!("{}", s.round() as i32) } else { format!("{s:.1}") }
 }
 
+#[must_use]
 pub fn alert_for(r: &Review) -> Alert {
     let text: String = r.content.chars().take(BODY_CHARS).collect();
     let text = if text.is_empty() { "（无文字）".to_string() }
@@ -69,6 +71,7 @@ pub struct FlushReport {
 }
 
 impl Dispatcher {
+    #[must_use]
     pub fn new(notifiers: Vec<Box<dyn Notifier>>) -> Self {
         Self { notifiers }
     }
@@ -87,6 +90,7 @@ impl Dispatcher {
         Self::new(v)
     }
 
+    #[must_use]
     pub fn ids(&self) -> Vec<&'static str> {
         self.notifiers.iter().map(|n| n.id()).collect()
     }

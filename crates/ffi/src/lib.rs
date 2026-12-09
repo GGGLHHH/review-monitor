@@ -14,9 +14,14 @@ use rm_core::notify::{fmt_star, Alert, AlertKind, Dispatcher, Notifier};
 use rm_core::poller::{self, Login, Poller};
 use rm_core::store::Store;
 use rm_core::Platform;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Once};
+use rm_core::http::HttpReply;
+use std::error::Error;
+use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::Instant;
+use std::{fs, mem};
+use tracing_appender::rolling;
 
 uniffi::setup_scaffolding!();
 
@@ -121,6 +126,7 @@ pub struct FilterGroupInfo {
 
 /// 网页星级档位 band（「全部」「中差评」…）里能细筛哪几星
 #[uniffi::export]
+#[must_use]
 pub fn review_star_options(is_mt: bool, band: String) -> Vec<u8> {
     let p = if is_mt { Platform::Meituan } else { Platform::Dianping };
     browse::stars_in_band(p, &band)
@@ -128,6 +134,7 @@ pub fn review_star_options(is_mt: bool, band: String) -> Vec<u8> {
 
 /// 该平台网页版上的筛选项（顺序同网页）
 #[uniffi::export]
+#[must_use]
 pub fn review_filters(is_mt: bool) -> Vec<FilterGroupInfo> {
     let p = if is_mt { Platform::Meituan } else { Platform::Dianping };
     browse::filter_groups(p).into_iter().map(|g| FilterGroupInfo {
@@ -287,12 +294,14 @@ pub struct Launch {
 
 /// 解析 review-monitor:// 链接；不是本程序的链接返回 None
 #[uniffi::export]
+#[must_use]
 pub fn parse_launch(uri: String) -> Option<Launch> {
     Some(launch_of(&activate::parse(&uri)?))
 }
 
 /// 列表里点卡片：和点通知走同一条路
 #[uniffi::export]
+#[must_use]
 pub fn launch_for_review(key: String) -> Option<Launch> {
     let (platform, feedback_id) = activate::split_key(&key)?;
     Some(launch_of(&Activation::Review { platform, feedback_id }))
@@ -309,17 +318,20 @@ fn launch_of(a: &Activation) -> Launch {
 
 /// 登录网页的起始地址（没登录会跳到登录页，登录完跳回经营宝后台）
 #[uniffi::export]
+#[must_use]
 pub fn start_url() -> String {
     poller::START_URL.into()
 }
 
 /// 不改配置，只校验；返回中文错误，合法返回空列表
 #[uniffi::export]
+#[must_use]
 pub fn validate_settings(s: Settings) -> Vec<String> {
     apply_settings(&Config::default(), &s).validate().err().unwrap_or_default()
 }
 
 #[uniffi::export]
+#[must_use]
 pub fn default_settings() -> Settings {
     (&Config::default()).into()
 }
@@ -331,9 +343,9 @@ pub enum EngineError {
     Failed { msg: String },
 }
 
-impl std::error::Error for EngineError {}
-impl std::fmt::Display for EngineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Error for EngineError {}
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self { EngineError::Failed { msg } => f.write_str(msg) }
     }
 }
@@ -351,9 +363,25 @@ struct Inner {
     cfg_warn: Option<String>,
 }
 
+impl Inner {
+    /// 从数据目录读配置、打开数据库。要紧的状态都在磁盘上，内存里的随时可以丢掉重建
+    fn open(dir: &Path, host: Arc<dyn Host>) -> anyhow::Result<Self> {
+        let config_path = dir.join("config.toml");
+        let (cfg, cfg_warn) = Config::load_or_default(&config_path);
+        if let Some(w) = &cfg_warn { tracing::warn!("{w}"); }
+        let store = Store::open(&dir.join("data.db"))?;
+        let disp = dispatcher(&cfg, &host);
+        let poller = Poller::new(cfg, store, disp, mono_now());
+        Ok(Self { poller, net: ThreadTransport::default(), host, config_path, cfg_warn })
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct Engine {
     inner: Mutex<Inner>,
+    /// 锁中毒后从这里重建 Inner
+    data_dir: PathBuf,
+    host: Arc<dyn Host>,
     /// 评价页的查询用：在调用方的线程里同步发，不经过轮询，也不占着 inner 的锁
     client: Client,
 }
@@ -366,10 +394,12 @@ fn mono_now() -> Instant {
     use std::sync::OnceLock;
     use std::time::Duration;
     static BASE: OnceLock<(Instant, Option<Duration>)> = OnceLock::new();
+    #[cfg_attr(target_os = "android", expect(unsafe_code, reason = "CLOCK_BOOTTIME 只能用 libc 读"))]
     fn boottime() -> Option<Duration> {
         #[cfg(target_os = "android")]
         {
             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: ts 是本函数里的可写变量，clock_gettime 只往里写一个 timespec
             if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
                 return Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
             }
@@ -395,18 +425,18 @@ fn dispatcher(cfg: &Config, host: &Arc<dyn Host>) -> Dispatcher {
 
 static LOG: Once = Once::new();
 
-fn init_logging(dir: &std::path::Path) {
+fn init_logging(dir: &Path) {
     LOG.call_once(|| {
         use tracing_subscriber::{fmt, prelude::*, EnvFilter};
         let filter = EnvFilter::new("info,rm_core=debug,rm_ffi=debug");
-        let file = tracing_appender::rolling::Builder::new()
-            .rotation(tracing_appender::rolling::Rotation::DAILY)
+        let file = rolling::Builder::new()
+            .rotation(rolling::Rotation::DAILY)
             .filename_prefix("review-monitor")
             .filename_suffix("log")
             .max_log_files(14)
             .build(dir.join("logs"))
             .ok()
-            .map(|a| fmt::layer().with_writer(std::sync::Mutex::new(a)).with_ansi(false));
+            .map(|a| fmt::layer().with_writer(Mutex::new(a)).with_ansi(false));
         let reg = tracing_subscriber::registry().with(filter).with(file);
         #[cfg(target_os = "android")]
         let reg = reg.with(paranoid_android::layer("RM.Core").with_ansi(false).without_time());
@@ -419,9 +449,18 @@ fn fail(m: &str) -> EngineError {
 }
 
 impl Engine {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        // 某次调用 panic 了也别让整个程序跟着锁死
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        if let Ok(g) = self.inner.lock() { return g; }
+        // 某次调用持锁时 panic 了：里面的状态可能只改了一半，不读它。评价、发件箱、登录 cookie、配置都在磁盘上，
+        // 整份从磁盘重建；丢掉的只是进行中的这一轮检查，下一拍重新开始。重建也失败就再 panic，下次调用再试
+        tracing::error!("Engine 的锁中毒了（之前有调用 panic），从磁盘重建状态");
+        self.inner.clear_poison();
+        let mut g = self.inner.lock().expect("刚清掉中毒标记，没有别的调用会在这一瞬间 panic");
+        match Inner::open(&self.data_dir, self.host.clone()) {
+            Ok(fresh) => *g = fresh,
+            Err(e) => panic!("从磁盘重建 Engine 失败: {e:#}"),
+        }
+        g
     }
 
     /// 评价页自己发的请求：拿一份当前 cookie，在调用方线程里同步发（不占着锁），
@@ -430,7 +469,7 @@ impl Engine {
         &self,
         req_id: &str,
         make: impl FnOnce(&Inner) -> Result<poller::Call, EngineError>,
-    ) -> Result<rm_core::http::HttpReply, EngineError> {
+    ) -> Result<HttpReply, EngineError> {
         let req = {
             let g = self.lock();
             if !g.poller.has_credentials() { return Err(fail("还没登录")); }
@@ -460,19 +499,11 @@ impl Engine {
     #[uniffi::constructor]
     pub fn new(data_dir: String, host: Arc<dyn Host>) -> Result<Arc<Self>, EngineError> {
         let dir = PathBuf::from(data_dir);
-        std::fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
+        fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
         init_logging(&dir);
-        let config_path = dir.join("config.toml");
-        let (cfg, cfg_warn) = Config::load_or_default(&config_path);
-        if let Some(w) = &cfg_warn { tracing::warn!("{w}"); }
-        let store = Store::open(&dir.join("data.db"))?;
-        let disp = dispatcher(&cfg, &host);
+        let inner = Inner::open(&dir, host.clone())?;
         tracing::info!("Engine 启动，数据目录 {}", dir.display());
-        let poller = Poller::new(cfg, store, disp, mono_now());
-        Ok(Arc::new(Self {
-            inner: Mutex::new(Inner { poller, net: ThreadTransport::default(), host, config_path, cfg_warn }),
-            client: Client::default(),
-        }))
+        Ok(Arc::new(Self { inner: Mutex::new(inner), data_dir: dir, host, client: Client::default() }))
     }
 
     /// 评价页：按网页版的筛选查一页评价（只读）。**会阻塞到接口返回（最长 15 秒），要在后台线程里调。**
@@ -551,7 +582,7 @@ impl Engine {
             && n > 0
         {
             if !banner.is_empty() { banner.push_str("  "); }
-            banner.push_str(&format!("有 {n} 条通知多次发送失败已放弃。"));
+            let _ = write!(banner, "有 {n} 条通知多次发送失败已放弃。");
         }
         StatusInfo {
             login: match st.login { Login::Unknown => 0, Login::In => 1, Login::Out => 2 },
@@ -605,12 +636,12 @@ impl Engine {
 
     /// 列表要不要刷新（取一次就清掉）
     pub fn take_list_dirty(&self) -> bool {
-        std::mem::take(&mut self.lock().poller.list_dirty)
+        mem::take(&mut self.lock().poller.list_dirty)
     }
 
     /// 掉线等需要用户处理（取一次就清掉）：界面应切到登录页
     pub fn take_attention(&self) -> bool {
-        std::mem::take(&mut self.lock().poller.attention)
+        mem::take(&mut self.lock().poller.attention)
     }
 
     pub fn settings(&self) -> Settings {
@@ -704,7 +735,7 @@ mod tests {
         assert!(e.set_credentials("bsid=1; a=2".into(), "UA".into()));
         assert!(e.has_credentials());
         drop(e);
-        let e = Engine::new(dir.path().display().to_string(), host.clone()).unwrap();
+        let e = Engine::new(dir.path().display().to_string(), host).unwrap();
         assert!(e.has_credentials());
         e.logout();
         assert!(!e.has_credentials());
@@ -714,6 +745,27 @@ mod tests {
         s.interval_minutes = 999;
         assert!(!e.save_settings(s).is_empty());
         assert!(dir.path().join("data.db").exists());
+    }
+
+    use std::thread;
+
+    struct PanicHost;
+    impl Host for PanicHost {
+        fn notify(&self, _alert: AlertInfo) -> bool { panic!("宿主出错") }
+    }
+
+    #[test]
+    fn panic_while_locked_rebuilds_from_disk() {
+        // 某次调用持锁时 panic 了：内存里的状态可能只改了一半，丢掉它，从磁盘重建
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path().display().to_string(), Arc::new(PanicHost)).unwrap();
+        assert!(e.set_credentials("bsid=1".into(), "UA".into()));
+        assert!(e.take_list_dirty());
+        assert!(!e.take_list_dirty(), "取过一次就清掉了（只在内存里）");
+        let e2 = e.clone();
+        assert!(thread::spawn(move || e2.system_alert("t".into(), "b".into())).join().is_err(), "通知时 panic");
+        assert!(e.has_credentials(), "存在磁盘上的照样在");
+        assert!(e.take_list_dirty(), "内存状态是重建的：界面会整体刷新一次");
     }
 
     #[test]

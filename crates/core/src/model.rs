@@ -12,6 +12,7 @@ impl Platform {
     pub const ALL: [Platform; 2] = [Platform::Meituan, Platform::Dianping];
 
     /// 去重键前缀
+    #[must_use]
     pub fn key_prefix(self) -> &'static str {
         match self {
             Platform::Meituan => "mt",
@@ -19,6 +20,7 @@ impl Platform {
         }
     }
 
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Platform::Meituan => "美团",
@@ -27,6 +29,7 @@ impl Platform {
     }
 
     /// 与 web/reveal.js 中 REVEAL_TAB 的键一致
+    #[must_use]
     pub fn js_name(self) -> &'static str {
         match self {
             Platform::Meituan => "meituan",
@@ -34,6 +37,7 @@ impl Platform {
         }
     }
 
+    #[must_use]
     pub fn from_prefix(s: &str) -> Option<Platform> {
         match s {
             "mt" => Some(Platform::Meituan),
@@ -60,6 +64,7 @@ pub struct Review {
 }
 
 impl Review {
+    #[must_use]
     pub fn make_key(platform: Platform, feedback_id: i64) -> String {
         format!("{}:{}", platform.key_prefix(), feedback_id)
     }

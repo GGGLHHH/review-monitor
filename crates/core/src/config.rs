@@ -4,6 +4,7 @@ use crate::rules::Rules;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::fs;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -80,6 +81,7 @@ impl Config {
         if e.is_empty() { Ok(()) } else { Err(e) }
     }
 
+    #[must_use]
     pub fn rules(&self) -> Rules {
         Rules {
             meituan_max_star: self.rules.meituan_max_star,
@@ -90,8 +92,9 @@ impl Config {
     }
 
     /// 读配置；文件不存在 → 默认值；损坏或不合法 → 默认值 + 警告，并把原文件备份为 `.bad`
+    #[must_use]
     pub fn load_or_default(path: &Path) -> (Config, Option<String>) {
-        let Ok(text) = std::fs::read_to_string(path) else { return (Config::default(), None) };
+        let Ok(text) = fs::read_to_string(path) else { return (Config::default(), None) };
         let parsed = toml::from_str::<Config>(&text).map_err(|e| e.to_string()).and_then(|c| {
             c.validate().map(|_| c).map_err(|errs| errs.join("；"))
         });
@@ -99,7 +102,7 @@ impl Config {
             Ok(c) => (c, None),
             Err(why) => {
                 let bak = path.with_extension("toml.bad");
-                let _ = std::fs::copy(path, &bak);
+                let _ = fs::copy(path, &bak);
                 (Config::default(), Some(format!("配置文件有误，已改用默认配置（原文件备份为 {}）：{why}", bak.display())))
             }
         }
@@ -108,10 +111,10 @@ impl Config {
     /// 校验后原子写入（先写临时文件再改名）
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate().map_err(|e| anyhow::anyhow!(e.join("；")))?;
-        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+        if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
+        fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        fs::rename(&tmp, path)?;
         Ok(())
     }
 }
@@ -148,7 +151,7 @@ mod tests {
     fn corrupt_file_falls_back() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("config.toml");
-        std::fs::write(&p, "this is = = not toml").unwrap();
+        fs::write(&p, "this is = = not toml").unwrap();
         let (c, warn) = Config::load_or_default(&p);
         assert_eq!(c, Config::default());
         assert!(warn.unwrap().contains("默认配置"));
@@ -159,7 +162,7 @@ mod tests {
     fn invalid_values_in_file_fall_back() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("config.toml");
-        std::fs::write(&p, "[poll]\ninterval_minutes = 999\n").unwrap();
+        fs::write(&p, "[poll]\ninterval_minutes = 999\n").unwrap();
         let (c, warn) = Config::load_or_default(&p);
         assert_eq!(c, Config::default());
         assert!(warn.unwrap().contains("轮询间隔"));
@@ -169,7 +172,7 @@ mod tests {
     fn partial_file_uses_defaults_for_rest() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("config.toml");
-        std::fs::write(&p, "[poll]\ninterval_minutes = 5\n").unwrap();
+        fs::write(&p, "[poll]\ninterval_minutes = 5\n").unwrap();
         let (c, warn) = Config::load_or_default(&p);
         assert!(warn.is_none());
         assert_eq!(c.poll.interval_minutes, 5);

@@ -1,4 +1,5 @@
 //! 托盘图标：关窗后程序继续在后台监控。
+use image::imageops::FilterType;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -15,7 +16,7 @@ pub struct Tray {
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn load_icon() -> anyhow::Result<Icon> {
-    let img = image::load_from_memory(ICON_PNG)?.resize(64, 64, image::imageops::FilterType::Lanczos3).into_rgba8();
+    let img = image::load_from_memory(ICON_PNG)?.resize(64, 64, FilterType::Lanczos3).into_rgba8();
     let (w, h) = img.dimensions();
     Ok(Icon::from_rgba(img.into_raw(), w, h)?)
 }

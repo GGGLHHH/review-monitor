@@ -9,6 +9,7 @@ pub struct Rules {
 }
 
 impl Rules {
+    #[must_use]
     pub fn max_star(&self, p: Platform) -> f32 {
         match p {
             Platform::Meituan => self.meituan_max_star,
@@ -16,6 +17,7 @@ impl Rules {
         }
     }
 
+    #[must_use]
     pub fn is_bad(&self, r: &Review) -> bool {
         self.platforms.contains(&r.platform)
             && r.star <= self.max_star(r.platform) + 1e-4

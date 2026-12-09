@@ -4,6 +4,8 @@
 use rm_core::http::BASE;
 use rm_core::Platform;
 use std::cell::{Cell, RefCell};
+#[cfg(debug_assertions)]
+use std::env;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
@@ -67,7 +69,7 @@ impl Host {
         let mut builder = WebViewBuilder::new_with_web_context(ctx);
         // 仅调试版：设了 RM_CDP_PORT 就开远程调试端口，方便用 tools/cdp.mjs 看已登录的页面
         #[cfg(debug_assertions)]
-        if let Ok(port) = std::env::var("RM_CDP_PORT") {
+        if let Ok(port) = env::var("RM_CDP_PORT") {
             use wry::WebViewBuilderExtWindows;
             builder = builder.with_additional_browser_args(format!(
                 "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"

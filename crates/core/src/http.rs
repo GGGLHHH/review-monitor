@@ -4,6 +4,8 @@
 //! 不带页面 H5guard 生成的 `mtgsig` 签名，都返回 200 和正常数据。所以登录以后不再需要网页。
 //! 电脑版和安卓版共用这一份（安卓经 rm-ffi 调用）。
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
+use ureq::config::Config;
 use std::time::Duration;
 
 pub const BASE: &str = "https://ecom.meituan.com";
@@ -78,8 +80,9 @@ pub struct ThreadTransport {
 }
 
 /// 统一的 HTTP 客户端设置：15 秒总超时，4xx/5xx 不当错误
+#[must_use]
 pub fn agent() -> ureq::Agent {
-    ureq::config::Config::builder()
+    Config::builder()
         .timeout_global(Some(TIMEOUT))
         .http_status_as_error(false)
         .build()
@@ -97,6 +100,7 @@ impl Default for Client {
 }
 
 impl Client {
+    #[must_use]
     pub fn call(&self, req_id: &str, r: &HttpRequest) -> HttpReply {
         perform(&self.0, req_id, r)
     }
@@ -111,6 +115,7 @@ impl Default for ThreadTransport {
 
 impl ThreadTransport {
     /// 已经回来的结果（不阻塞）
+    #[must_use]
     pub fn drain(&self) -> Vec<HttpReply> {
         self.rx.try_iter().collect()
     }
@@ -119,6 +124,6 @@ impl ThreadTransport {
 impl Transport for ThreadTransport {
     fn send(&self, req_id: &str, req: HttpRequest) {
         let (agent, tx, req_id) = (self.agent.clone(), self.tx.clone(), req_id.to_string());
-        std::thread::spawn(move || { let _ = tx.send(perform(&agent, &req_id, &req)); });
+        thread::spawn(move || { let _ = tx.send(perform(&agent, &req_id, &req)); });
     }
 }

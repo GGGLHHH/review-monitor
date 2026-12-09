@@ -63,6 +63,7 @@ pub fn parse_list(platform: Platform, body: &str) -> Result<ListPage, ParseError
 }
 
 /// 去掉 HTML 标签、解码常见实体、把连续空白合并成一个空格
+#[must_use]
 pub fn clean_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;

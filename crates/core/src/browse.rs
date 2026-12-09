@@ -24,6 +24,7 @@ fn g(key: &'static str, label: &'static str, options: &[&'static str], default: 
 }
 
 /// 该平台网页版上能选的筛选（顺序即网页上的顺序）。美团的「用户」只有「全部」，不显示
+#[must_use]
 pub fn filter_groups(p: Platform) -> Vec<FilterGroup> {
     let reply = g("replyType", "回复状态", &["全部", "未回复", "已回复"], "未回复");
     let time = g("timeType", "时间", &["近7天", "近30天", "全部"], "近30天");
@@ -45,6 +46,7 @@ pub fn filter_groups(p: Platform) -> Vec<FilterGroup> {
 }
 
 /// 网页版的时间换算：近7天 = 6 天前 0 点 ~ 今天 24 点；近30天 = 29 天前 0 点起；全部 = -1 / -1
+#[must_use]
 pub fn time_range(time_type: &str, now: DateTime<Local>) -> (i64, i64) {
     let back = match time_type {
         "近7天" => 6,
@@ -82,6 +84,7 @@ pub fn list_body(p: Platform, poi_id: &str, page_no: u32, page_size: u32, picked
 
 /// 这条评价算「几星」：半星归到低一档（2.5★ 算 2 星，3.5★ 算 3 星），0.5★ 算 1 星。
 /// 这样美团的「中差评」正好是 1~3 星、「好评」正好是 4~5 星。
+#[must_use]
 pub fn star_bucket(star: f32) -> u8 {
     (star + 1e-4).floor().clamp(1.0, 5.0) as u8
 }
@@ -113,6 +116,7 @@ pub fn stars_in_band(p: Platform, band: &str) -> Vec<u8> {
 /// 细筛时实际发给接口的星级档位：用户自己选了档位就照用；选的是「全部」，
 /// 就挑一个**完整装下**所选星数的最窄档位（只看 1 星 → 发「中差评」），少翻很多页。
 /// 一个星数跨两个档位时（点评的 2 星 = 2.0 差评 + 2.5 中评）只能发「全部」，不然会漏
+#[must_use]
 pub fn star_band_for(p: Platform, band: &str, stars: &[u8]) -> String {
     let opts = filter_groups(p).into_iter().find(|g| g.key == "starType").map(|g| g.options).unwrap_or_default();
     if stars.is_empty() || band != "全部" || !opts.contains(&band) {
@@ -171,6 +175,7 @@ pub struct FeedbackPage {
 }
 
 /// 发布时间：今年的只写月日
+#[must_use]
 pub fn fmt_time(ms: i64, now: DateTime<Local>) -> String {
     match Local.timestamp_millis_opt(ms).single() {
         Some(t) if t.year() == now.year() => t.format("%m-%d %H:%M").to_string(),
@@ -301,6 +306,7 @@ pub fn reply_outcome(status: Option<u16>, body: &str) -> Result<(), String> {
 }
 
 /// 列表接口说「没登录」：401，或正文里 status/code 是 303、401
+#[must_use]
 pub fn is_login_lost(status: Option<u16>, body: &str) -> bool {
     if status == Some(401) { return true; }
     let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
@@ -311,6 +317,7 @@ pub fn is_login_lost(status: Option<u16>, body: &str) -> bool {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+    use std::{env, fs};
 
     fn at(y: i32, m: u32, d: u32, h: u32) -> DateTime<Local> {
         Local.from_local_datetime(&NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, 0, 0).unwrap()).unwrap()
@@ -421,11 +428,11 @@ mod tests {
     #[test]
     #[ignore]
     fn real_samples() {
-        let list = std::env::var("RM_BROWSE_SAMPLES").expect("设置 RM_BROWSE_SAMPLES");
+        let list = env::var("RM_BROWSE_SAMPLES").expect("设置 RM_BROWSE_SAMPLES");
         for item in list.split(';') {
             let (plat, path) = item.split_once(':').unwrap();
             let p = if plat == "mt" { Platform::Meituan } else { Platform::Dianping };
-            let body = std::fs::read_to_string(path).unwrap();
+            let body = fs::read_to_string(path).unwrap();
             let page = parse_page(p, &body, Local::now()).unwrap();
             println!("{path}: total {} 本页 {}", page.total, page.items.len());
             for f in page.items.iter().take(3) {

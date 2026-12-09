@@ -20,9 +20,19 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use rm_core::notify::toast;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::{env, io, ptr};
+use tracing_appender::{non_blocking, rolling};
+use ui::{AppWindow, ReviewRow};
 use webview::{Host, Inbox};
 
-slint::include_modules!();
+/// Slint 由 ui/*.slint 生成的界面代码
+mod ui {
+    #![expect(clippy::absolute_paths, clippy::unwrap_used, clippy::todo, reason = "slint-build 生成的代码，不归本项目改")]
+    slint::include_modules!();
+}
 
 const TAB_BACKEND: i32 = 1;
 const LIST_LIMIT: u32 = 300;
@@ -59,15 +69,15 @@ fn run() -> anyhow::Result<()> {
     tracing::info!("启动，数据目录 {}", dirs.root.display());
 
     // 命令行里可能带着点通知传来的 review-monitor:// 链接
-    let initial = std::env::args().skip(1).find_map(|a| activate::parse(&a));
+    let initial = env::args().skip(1).find_map(|a| activate::parse(&a));
     let Some(_instance) = single_instance() else {
         // 已经有一个在跑：把请求交给它（没带链接就是让它把窗口提到前面）
         activation::forward(&dirs.root, &initial.unwrap_or(Activation::Open).uri());
         return Ok(());
     };
     activation::clear(&dirs.root);
-    if activation::register(&dirs.root) && rm_core::notify::toast::app_id_enabled(activation::APP_ID) {
-        rm_core::notify::toast::set_app_id(activation::APP_ID);
+    if activation::register(&dirs.root) && toast::app_id_enabled(activation::APP_ID) {
+        toast::set_app_id(activation::APP_ID);
         tracing::info!("通知使用自己的应用 ID {}", activation::APP_ID);
     } else {
         tracing::warn!("通知改用 PowerShell 的应用 ID");
@@ -144,7 +154,6 @@ fn run() -> anyhow::Result<()> {
 
     // 关窗 = 缩到托盘（第一次提示一下）
     {
-        let window_shown = window_shown.clone();
         let sync = sync_backend.clone();
         let told = Cell::new(false);
         ui.window().on_close_requested(move || {
@@ -249,16 +258,12 @@ fn run() -> anyhow::Result<()> {
     let main_timer = slint::Timer::default();
     {
         let ui_w = ui.as_weak();
-        let p = poller.clone();
-        let host = host.clone();
-        let inbox = inbox.clone();
-        let rows = rows.clone();
-        let banner = banner.clone();
-        let show = show_window.clone();
-        let sync = sync_backend.clone();
-        let pending = pending.clone();
-        let reveal = reveal.clone();
-        let root = dirs.root.clone();
+        let p = poller;
+        let host = host;
+        let rows = rows;
+        let show = show_window;
+        let sync = sync_backend;
+        let root = dirs.root;
         let net = ThreadTransport::default();
         let harvest = RefCell::new(harvest::Harvest::default());
         let harvest_at: Cell<Option<Instant>> = Cell::new(None);
@@ -331,13 +336,14 @@ fn run() -> anyhow::Result<()> {
             }
 
             // 网页里登录好了就把 cookie 交给 Poller（读 cookie 时别借着 p：它会转一圈消息循环）
-            let out = p.borrow().status.login == Login::Out;
-            let due = harvest_at.get().is_none_or(|t| out && now.duration_since(t) >= HARVEST_EVERY);
+            let login = p.borrow().status.login;
+            let due = harvest_at.get().is_none_or(|t| login == Login::Out && now.duration_since(t) >= HARVEST_EVERY);
             if entered || due {
                 harvest_at.set(Some(now));
                 if let Some(header) = h.cookie_header() {
                     let web = Credentials::from_header(&header, &web_ua.borrow());
-                    let hand = harvest.borrow_mut().should_hand(&web, p.borrow().credentials(), out, entered);
+                    let trigger = if entered { harvest::Trigger::EnteredBackend } else { harvest::Trigger::Timer };
+                    let hand = harvest.borrow_mut().should_hand(&web, p.borrow().credentials(), login, trigger);
                     if hand { p.borrow_mut().set_credentials(&header, &web.user_agent, now); }
                 }
             }
@@ -421,7 +427,7 @@ fn update_status(ui: &AppWindow, p: &Poller, banner: &str) {
         && n > 0
     {
         if !b.is_empty() { b.push_str("  "); }
-        b.push_str(&format!("有 {n} 条通知多次发送失败已放弃，详见日志。"));
+        let _ = write!(b, "有 {n} 条通知多次发送失败已放弃，详见日志。");
     }
     ui.set_banner(b.into());
 }
@@ -490,10 +496,10 @@ fn settings_from_ui(ui: &AppWindow, base: &Config) -> Config {
     c
 }
 
-fn init_logging(dir: &std::path::Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+fn init_logging(dir: &Path) -> Option<non_blocking::WorkerGuard> {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-    let appender = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
+    let appender = rolling::Builder::new()
+        .rotation(rolling::Rotation::DAILY)
         .filename_prefix("review-monitor")
         .filename_suffix("log")
         .max_log_files(14)
@@ -504,25 +510,30 @@ fn init_logging(dir: &std::path::Path) -> Option<tracing_appender::non_blocking:
     tracing_subscriber::registry()
         .with(filter)
         .with(fmt::layer().with_writer(nb).with_ansi(false))
-        .with(fmt::layer().with_writer(std::io::stderr))
+        .with(fmt::layer().with_writer(io::stderr))
         .init();
     Some(guard)
 }
 
 /// 全局命名互斥量：同一时间只允许一个实例（避免两份程序同时用一个登录态轮询）
+#[expect(unsafe_code, reason = "命名互斥量要调 Win32 API")]
 fn single_instance() -> Option<isize> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     let name: Vec<u16> = "Local\\review-monitor-single-instance\0".encode_utf16().collect();
-    let h = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+    // SAFETY: name 是以 0 结尾的 UTF-16，调用期间活着；安全属性传空指针表示默认
+    let h = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
     if h.is_null() { return Some(0); }
+    // SAFETY: 只读当前线程的错误码
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return None; }
     Some(h as isize)
 }
 
+#[expect(unsafe_code, reason = "启动失败时弹系统对话框要调 Win32 API")]
 fn message_box(text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
     let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let c: Vec<u16> = "差评监控".encode_utf16().chain([0]).collect();
-    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+    // SAFETY: t、c 是以 0 结尾的 UTF-16，调用期间活着；没有父窗口传空指针
+    unsafe { MessageBoxW(ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION) };
 }
