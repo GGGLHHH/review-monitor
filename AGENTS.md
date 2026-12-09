@@ -13,7 +13,13 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
-`#[cfg(target_os = "android")]` 的代码在 Windows 上不参与检查，改了它要用 `cargo ndk` 编一次安卓（见 `android/build-rust.sh`）。
+`#[cfg(target_os = "android")]` 的代码在 Windows 上不参与检查，要再跑一遍安卓目标的 clippy（需要 Android NDK）：
+
+```bash
+cargo ndk -t arm64-v8a clippy -p rm-ffi -p rm-core --all-targets -- -D warnings
+```
+
+改了 `crates/ffi` 导出的接口，要跑 `android/build-rust.sh` 重新生成 Kotlin 绑定，再 `cd android && ./gradlew assembleDebug`。
 
 ### 例外
 

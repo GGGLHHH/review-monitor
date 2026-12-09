@@ -16,7 +16,7 @@ use rm_core::login::Login;
 use rm_core::notify::{Alert, AlertKind, Dispatcher, Notifier};
 use rm_core::poller::Poller;
 use rm_core::stars::{self, fmt_star};
-use rm_core::store::{ReviewFilter, Store};
+use rm_core::store::Store;
 use rm_core::thread_transport::ThreadTransport;
 use rm_core::{Platform, ReviewKey, filter_group, reply, site};
 use std::collections::{BTreeMap, HashMap};
@@ -105,22 +105,6 @@ pub struct StatusInfo {
     pub banner: String,
 }
 
-#[derive(uniffi::Record, Debug, Clone)]
-pub struct ReviewRow {
-    pub key: String,
-    /// 美团 / 点评
-    pub platform: String,
-    pub is_mt: bool,
-    /// 「2.5★」
-    pub star: String,
-    pub time: String,
-    pub content: String,
-    pub source: String,
-    pub replied: bool,
-    pub bad: bool,
-    pub read: bool,
-}
-
 // ---------------- 评价页（按网页版筛选直接查经营宝）----------------
 
 /// 一组筛选（回复状态 / 星级 / 来源 / 用户 / 时间），options 就是发给接口的值
@@ -132,28 +116,43 @@ pub struct FilterGroupInfo {
     pub default_value: String,
 }
 
+/// 美团还是点评。导出给 Kotlin，代替调用处看不懂的 `is_mt: bool`
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewPlatform {
+    Meituan,
+    Dianping,
+}
+
+impl From<ReviewPlatform> for Platform {
+    fn from(platform: ReviewPlatform) -> Self {
+        match platform {
+            ReviewPlatform::Meituan => Platform::Meituan,
+            ReviewPlatform::Dianping => Platform::Dianping,
+        }
+    }
+}
+
+impl From<Platform> for ReviewPlatform {
+    fn from(platform: Platform) -> Self {
+        match platform {
+            Platform::Meituan => ReviewPlatform::Meituan,
+            Platform::Dianping => ReviewPlatform::Dianping,
+        }
+    }
+}
+
 /// 网页星级档位 band（「全部」「中差评」…）里能细筛哪几星
 #[uniffi::export]
 #[must_use]
-pub fn review_star_options(is_mt: bool, band: String) -> Vec<u8> {
-    let platform = if is_mt {
-        Platform::Meituan
-    } else {
-        Platform::Dianping
-    };
-    stars::stars_in_band(platform, &band)
+pub fn review_star_options(platform: ReviewPlatform, band: String) -> Vec<u8> {
+    stars::stars_in_band(platform.into(), &band)
 }
 
 /// 该平台网页版上的筛选项（顺序同网页）
 #[uniffi::export]
 #[must_use]
-pub fn review_filters(is_mt: bool) -> Vec<FilterGroupInfo> {
-    let platform = if is_mt {
-        Platform::Meituan
-    } else {
-        Platform::Dianping
-    };
-    filter_group::filter_groups(platform)
+pub fn review_filters(platform: ReviewPlatform) -> Vec<FilterGroupInfo> {
+    filter_group::filter_groups(platform.into())
         .into_iter()
         .map(|group| FilterGroupInfo {
             key: group.key.into(),
@@ -166,7 +165,7 @@ pub fn review_filters(is_mt: bool) -> Vec<FilterGroupInfo> {
 
 #[derive(uniffi::Record, Debug, Clone)]
 pub struct ReviewQuery {
-    pub is_mt: bool,
+    pub platform: ReviewPlatform,
     /// 从 1 开始
     pub page: u32,
     /// filterKey → 选中的值；没给的按默认
@@ -188,7 +187,7 @@ pub struct ReplyInfo {
 #[derive(uniffi::Record, Debug, Clone)]
 pub struct FeedbackInfo {
     pub key: String,
-    pub is_mt: bool,
+    pub platform: ReviewPlatform,
     pub feedback_id: i64,
     pub user_name: String,
     /// 「2.5★」
@@ -223,7 +222,7 @@ impl From<Feedback> for FeedbackInfo {
     fn from(feedback: Feedback) -> Self {
         Self {
             key: feedback.key,
-            is_mt: feedback.platform == Platform::Meituan,
+            platform: feedback.platform.into(),
             feedback_id: feedback.feedback_id,
             user_name: feedback.user_name,
             star: format!("{}★", fmt_star(feedback.star)),
@@ -332,14 +331,6 @@ pub fn parse_launch(uri: String) -> Option<Launch> {
     Some(launch_of(&activation))
 }
 
-/// 列表里点卡片：和点通知走同一条路
-#[uniffi::export]
-#[must_use]
-pub fn launch_for_review(key: String) -> Option<Launch> {
-    let review_key: ReviewKey = key.parse().ok()?;
-    Some(launch_of(&Activation::Review(review_key)))
-}
-
 fn launch_of(activation: &Activation) -> Launch {
     match activation {
         Activation::Open => Launch {
@@ -368,8 +359,8 @@ pub fn start_url() -> String {
 /// 不改配置，只校验；返回中文错误，合法返回空列表
 #[uniffi::export]
 #[must_use]
-pub fn validate_settings(s: Settings) -> Vec<String> {
-    apply_settings(&Config::default(), &s)
+pub fn validate_settings(settings: Settings) -> Vec<String> {
+    apply_settings(&Config::default(), &settings)
         .validate()
         .err()
         .unwrap_or_default()
@@ -385,21 +376,21 @@ pub fn default_settings() -> Settings {
 
 #[derive(Debug, uniffi::Error)]
 pub enum EngineError {
-    Failed { msg: String },
+    Failed { reason: String },
 }
 
 impl Error for EngineError {}
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EngineError::Failed { msg } => f.write_str(msg),
+            EngineError::Failed { reason } => f.write_str(reason),
         }
     }
 }
 impl From<anyhow::Error> for EngineError {
     fn from(e: anyhow::Error) -> Self {
         EngineError::Failed {
-            msg: format!("{e:#}"),
+            reason: format!("{e:#}"),
         }
     }
 }
@@ -528,7 +519,7 @@ fn init_logging(directory: &Path) {
 
 fn fail(message: &str) -> EngineError {
     EngineError::Failed {
-        msg: message.into(),
+        reason: message.into(),
     }
 }
 
@@ -588,7 +579,7 @@ impl Engine {
 impl Engine {
     /// data_dir：应用私有目录（Context.filesDir），里面放 config.toml、data.db、logs/
     #[uniffi::constructor]
-    pub fn new(data_dir: String, host: Arc<dyn Host>) -> Result<Arc<Self>, EngineError> {
+    pub fn try_new(data_dir: String, host: Arc<dyn Host>) -> Result<Arc<Self>, EngineError> {
         let directory = PathBuf::from(data_dir);
         fs::create_dir_all(&directory).map_err(anyhow::Error::from)?;
         init_logging(&directory);
@@ -604,14 +595,10 @@ impl Engine {
 
     /// 评价页：按网页版的筛选查一页评价（只读）。**会阻塞到接口返回（最长 15 秒），要在后台线程里调。**
     /// 没登录、登录失效、网络错误都以中文错误返回；登录失效时顺便让监控马上复查登录。
-    pub fn fetch_reviews(&self, q: ReviewQuery) -> Result<FeedbackPageInfo, EngineError> {
-        let platform = if q.is_mt {
-            Platform::Meituan
-        } else {
-            Platform::Dianping
-        };
-        let page = q.page.max(1);
-        let mut stars = q.stars.clone();
+    pub fn fetch_reviews(&self, query: ReviewQuery) -> Result<FeedbackPageInfo, EngineError> {
+        let platform: Platform = query.platform.into();
+        let page = query.page.max(1);
+        let mut stars = query.stars.clone();
         stars.sort_unstable();
         stars.dedup();
         stars.retain(|star| (1..=5).contains(star));
@@ -619,7 +606,7 @@ impl Engine {
             let Some(poi) = inner.poller.cached_pois().into_iter().next() else {
                 return Err(fail("还没取到门店，等第一次检查完成再试"));
             };
-            let mut picked: BTreeMap<String, String> = q.filters.into_iter().collect();
+            let mut picked: BTreeMap<String, String> = query.filters.into_iter().collect();
             let band = picked
                 .get("starType")
                 .cloned()
@@ -737,58 +724,12 @@ impl Engine {
         }
     }
 
-    /// 列表；only_bad=true 只看差评
-    pub fn reviews(&self, only_bad: bool, limit: u32) -> Vec<ReviewRow> {
-        let filter = if only_bad {
-            ReviewFilter::BadOnly
-        } else {
-            ReviewFilter::All
-        };
-        let inner = self.lock();
-        inner
-            .poller
-            .store
-            .recent(limit, filter)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|stored| {
-                let review = stored.review;
-                ReviewRow {
-                    key: review.key,
-                    platform: review.platform.label().into(),
-                    is_mt: review.platform == Platform::Meituan,
-                    star: format!("{}★", fmt_star(review.star)),
-                    time: review.add_time.format("%m-%d %H:%M").to_string(),
-                    content: review.content,
-                    source: review.source,
-                    replied: review.replied,
-                    bad: stored.is_bad,
-                    read: stored.read,
-                }
-            })
-            .collect()
-    }
-
-    pub fn unread_count(&self) -> u32 {
-        self.lock().poller.store.unread_bad_count().unwrap_or(0)
-    }
-
-    pub fn set_read(&self, key: String, read: bool) {
+    /// 点差评通知打开应用时，把那条评价标为已读
+    pub fn mark_read(&self, key: String) {
         let mut inner = self.lock();
-        let result = if read {
-            inner.poller.store.mark_read(&key)
-        } else {
-            inner.poller.store.mark_unread(&key)
-        };
-        if let Err(e) = result {
-            tracing::warn!("改已读失败 {key}: {e:#}");
+        if let Err(e) = inner.poller.store.mark_read(&key) {
+            tracing::warn!("标为已读失败 {key}: {e:#}");
         }
-        inner.poller.list_dirty = true;
-    }
-
-    pub fn mark_all_read(&self) {
-        let mut inner = self.lock();
-        let _ = inner.poller.store.mark_all_read();
         inner.poller.list_dirty = true;
     }
 
@@ -807,9 +748,9 @@ impl Engine {
     }
 
     /// 保存设置；成功返回空串，失败返回中文原因（不保存）
-    pub fn save_settings(&self, s: Settings) -> String {
+    pub fn save_settings(&self, settings: Settings) -> String {
         let mut inner = self.lock();
-        let config = apply_settings(inner.poller.config(), &s);
+        let config = apply_settings(inner.poller.config(), &settings);
         match config.save(&inner.config_path) {
             Ok(()) => {
                 let dispatcher = build_dispatcher(&config, &inner.host);
@@ -878,14 +819,13 @@ mod tests {
             "backend"
         );
         assert!(parse_launch("https://x".into()).is_none());
-        assert_eq!(launch_for_review("mt:1".into()).unwrap().kind, "review");
     }
 
     #[test]
     fn engine_drives_host() {
         let directory = tempfile::tempdir().unwrap();
         let host = Arc::new(FakeHost::default());
-        let engine = Engine::new(directory.path().display().to_string(), host.clone()).unwrap();
+        let engine = Engine::try_new(directory.path().display().to_string(), host.clone()).unwrap();
         // 还没登录过：直接进「需要登录」，不发请求、不提醒
         assert!(!engine.has_credentials());
         engine.check_now();
@@ -896,7 +836,7 @@ mod tests {
         assert!(!engine.set_credentials(" ".into(), "UA".into()));
         // 评价页：没登录时直接报错，不发请求
         let query = ReviewQuery {
-            is_mt: true,
+            platform: ReviewPlatform::Meituan,
             page: 1,
             filters: HashMap::new(),
             stars: vec![1],
@@ -930,17 +870,19 @@ mod tests {
                 .to_string()
                 .contains("还没登录")
         );
-        assert_eq!(review_filters(false).len(), 5);
-        assert_eq!(review_filters(true)[0].default_value, "未回复");
+        assert_eq!(review_filters(ReviewPlatform::Dianping).len(), 5);
+        assert_eq!(
+            review_filters(ReviewPlatform::Meituan)[0].default_value,
+            "未回复"
+        );
         // 交来 cookie 后存进库，重开 Engine 还在；退出登录就清掉
         assert!(engine.set_credentials("bsid=1; a=2".into(), "UA".into()));
         assert!(engine.has_credentials());
         drop(engine);
-        let engine = Engine::new(directory.path().display().to_string(), host).unwrap();
+        let engine = Engine::try_new(directory.path().display().to_string(), host).unwrap();
         assert!(engine.has_credentials());
         engine.logout();
         assert!(!engine.has_credentials());
-        assert!(engine.reviews(true, 10).is_empty());
         // 保存非法设置被拒
         let mut settings = engine.settings();
         settings.interval_minutes = 999;
@@ -962,7 +904,7 @@ mod tests {
         // 某次调用持锁时 panic 了：内存里的状态可能只改了一半，丢掉它，从磁盘重建
         let directory = tempfile::tempdir().unwrap();
         let engine =
-            Engine::new(directory.path().display().to_string(), Arc::new(PanicHost)).unwrap();
+            Engine::try_new(directory.path().display().to_string(), Arc::new(PanicHost)).unwrap();
         assert!(engine.set_credentials("bsid=1".into(), "UA".into()));
         assert!(engine.take_list_dirty());
         assert!(!engine.take_list_dirty(), "取过一次就清掉了（只在内存里）");

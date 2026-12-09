@@ -145,7 +145,7 @@ class MonitorService : Service() {
             .apply { setReferenceCounted(false) }
         rounds = RoundLog(java.io.File(filesDir, "rounds.log"))
         try {
-            engine = Engine(filesDir.absolutePath, EngineHost()).also { e ->
+            engine = Engine.tryNew(filesDir.absolutePath, EngineHost()).also { e ->
                 // 从旧版升级上来（以前 cookie 只在 WebView 里）：直接沿用，不用重新登录
                 if (!e.hasCredentials()) {
                     val c = WebHost.storedCookies()

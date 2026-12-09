@@ -50,7 +50,7 @@ class MainActivity : ComponentActivity() {
         val l = parseLaunch(uri) ?: return
         if (l.kind == "review" && l.reviewKey.isNotEmpty()) {
             focus = Focus(l.reviewKey, System.nanoTime())
-            service?.engine?.setRead(l.reviewKey, true)
+            service?.engine?.markRead(l.reviewKey)
         }
     }
 

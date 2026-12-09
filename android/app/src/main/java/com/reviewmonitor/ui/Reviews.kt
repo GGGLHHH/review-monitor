@@ -88,6 +88,7 @@ import com.reviewmonitor.core.Engine
 import com.reviewmonitor.core.EngineException
 import com.reviewmonitor.core.FeedbackInfo
 import com.reviewmonitor.core.ReplyInfo
+import com.reviewmonitor.core.ReviewPlatform
 import com.reviewmonitor.core.ReviewQuery
 import com.reviewmonitor.core.reviewFilters
 import com.reviewmonitor.core.reviewStarOptions
@@ -113,13 +114,13 @@ fun ReviewsPane(engine: Engine?, focus: Focus? = null) {
     val listState = rememberLazyListState()
     // 两个平台各记各的筛选，切回来还是原来选的
     val picked = remember { mutableStateMapOf<String, String>() }
-    val groups = remember(isMt) { reviewFilters(isMt) }
+    val groups = remember(isMt) { reviewFilters(platformOf(isMt)) }
     fun valueOf(key: String, def: String) = picked["${if (isMt) "mt" else "dp"}.$key"] ?: def
     fun filters() = groups.associate { it.key to valueOf(it.key, it.defaultValue) }
     // 按「几星」细筛（网页没有；Rust 换成最窄的星级档位去查，拉回来再筛）。只认当前档位里有的星数
     val stars = remember { mutableStateMapOf<String, List<Int>>() }
     val band = valueOf("starType", "全部")
-    val starOpts = remember(isMt, band) { reviewStarOptions(isMt, band).map { it.toInt() } }
+    val starOpts = remember(isMt, band) { reviewStarOptions(platformOf(isMt), band).map { it.toInt() } }
     fun pickedStars() = stars[if (isMt) "mt" else "dp"].orEmpty().filter { it in starOpts }.sorted()
 
     val items = remember { mutableStateListOf<FeedbackInfo>() }
@@ -139,7 +140,7 @@ fun ReviewsPane(engine: Engine?, focus: Focus? = null) {
 
     fun load(next: Int) {
         val e = engine ?: return
-        val q = ReviewQuery(isMt, next.toUInt(), filters(), pickedStars().map { it.toByte() }.toByteArray())
+        val q = ReviewQuery(platformOf(isMt), next.toUInt(), filters(), pickedStars().map { it.toByte() }.toByteArray())
         job?.cancel()
         loading = true; error = ""
         if (next == 1) { items.clear(); total = 0; page = 0; scanned = 0; dry = 0; filtersOpen = false }
@@ -156,7 +157,7 @@ fun ReviewsPane(engine: Engine?, focus: Focus? = null) {
                 // 接口返回空页就当到底了，免得一直翻
                 scanned = if (p.scanned == 0u) total else scanned + p.scanned.toInt()
                 dry = if (fresh.isEmpty()) dry + 1 else 0
-            }.onFailure { ex -> error = (ex as? EngineException.Failed)?.msg ?: (ex.message ?: "查询失败") }
+            }.onFailure { ex -> error = (ex as? EngineException.Failed)?.reason ?: (ex.message ?: "查询失败") }
             loading = false
         }
     }
@@ -166,7 +167,7 @@ fun ReviewsPane(engine: Engine?, focus: Focus? = null) {
         val mt = f.key.startsWith("mt:")
         val p = if (mt) "mt" else "dp"
         isMt = mt
-        for (g in reviewFilters(mt)) picked["$p.${g.key}"] = if (g.key == "timeType") "近7天" else "全部"
+        for (g in reviewFilters(platformOf(mt))) picked["$p.${g.key}"] = if (g.key == "timeType") "近7天" else "全部"
         stars.remove(p)
         highlight = f.key
         reload++
@@ -293,6 +294,9 @@ fun ReviewsPane(engine: Engine?, focus: Focus? = null) {
 /** 细筛时连续这么多页没筛中就停下，等用户点「继续往下找」 */
 private const val DRY_PAGES = 10
 
+/** 界面里用 isMt 记当前平台；交给 Rust 时换成枚举 */
+private fun platformOf(isMt: Boolean) = if (isMt) ReviewPlatform.MEITUAN else ReviewPlatform.DIANPING
+
 /** 「细分」一行：1★~5★ 多选，不选 = 不细筛 */
 @Composable
 private fun StarRow(options: List<Int>, picked: List<Int>, onToggle: (Int) -> Unit) {
@@ -368,7 +372,7 @@ private fun ReviewCard(f: FeedbackInfo, engine: Engine?, highlighted: Boolean = 
     var sending by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    val where = if (f.isMt) "美团" else "大众点评"
+    val where = if (f.platform == ReviewPlatform.MEITUAN) "美团" else "大众点评"
     if (confirm) {
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { confirm = false },
@@ -392,7 +396,7 @@ private fun ReviewCard(f: FeedbackInfo, engine: Engine?, highlighted: Boolean = 
                         val r = withContext(Dispatchers.IO) { runCatching { e.replyReview(f.key, content) } }
                         sending = false
                         r.onSuccess { text = ""; editing = false; onReplied(content) }
-                            .onFailure { ex -> err = (ex as? EngineException.Failed)?.msg ?: (ex.message ?: "发送失败") }
+                            .onFailure { ex -> err = (ex as? EngineException.Failed)?.reason ?: (ex.message ?: "发送失败") }
                     }
                 }
             },

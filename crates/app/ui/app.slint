@@ -97,7 +97,8 @@ export component AppWindow inherits Window {
 
     callback check-now();
     callback open-review(string);
-    callback toggle-read(string, bool);   // (key, 改成的状态)
+    callback mark-read(string);
+    callback mark-unread(string);
     callback mark-all-read();
     callback tab-changed(int);
     callback filter-changed(bool);
@@ -191,7 +192,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 1;
                         for r in root.rows: VerticalLayout {
                             padding-bottom: 10px;
-                            ReviewCard { item: r; open => { root.open-review(r.key); } read => { root.toggle-read(r.key, !r.read); } }
+                            ReviewCard { item: r; open => { root.open-review(r.key); } read => { if r.read { root.mark-unread(r.key); } else { root.mark-read(r.key); } } }
                         }
                     }
                 }

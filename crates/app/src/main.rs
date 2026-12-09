@@ -233,15 +233,20 @@ fn run() -> anyhow::Result<()> {
     {
         // 卡片上的「标为已读 / 未读」：只改状态，不跳转
         let poller = poller.clone();
-        ui.on_toggle_read(move |key, read| {
+        ui.on_mark_read(move |key| {
             let mut poller = poller.borrow_mut();
-            let result = if read {
-                poller.store.mark_read(&key)
-            } else {
-                poller.store.mark_unread(&key)
-            };
-            if let Err(e) = result {
-                tracing::warn!("改已读状态失败 {key}: {e:#}");
+            if let Err(e) = poller.store.mark_read(&key) {
+                tracing::warn!("标为已读失败 {key}: {e:#}");
+            }
+            poller.list_dirty = true;
+        });
+    }
+    {
+        let poller = poller.clone();
+        ui.on_mark_unread(move |key| {
+            let mut poller = poller.borrow_mut();
+            if let Err(e) = poller.store.mark_unread(&key) {
+                tracing::warn!("标为未读失败 {key}: {e:#}");
             }
             poller.list_dirty = true;
         });
