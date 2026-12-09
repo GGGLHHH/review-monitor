@@ -5,7 +5,7 @@
 //! - 点通知时系统会再启动一个 exe 并把链接当参数传进来。如果已经有实例在跑，新进程把链接写进
 //!   「信箱」文件后立刻退出，由正在运行的实例在主循环里取走处理。
 #![expect(unsafe_code, reason = "写注册表、把窗口提到前台要调 Win32 API")]
-use rm_core::activate::SCHEME;
+use rm_core::activation::SCHEME;
 use std::path::{Path, PathBuf};
 use std::{env, fs, ptr};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND};
@@ -14,34 +14,37 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyV
 pub const APP_ID: &str = "ReviewMonitor.App";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
 }
 
 /// 写 HKCU\<subkey> 下的字符串值（name=None 是默认值），键不存在会自动创建
 fn set_str(subkey: &str, name: Option<&str>, value: &str) -> anyhow::Result<()> {
-    let k = wide(subkey);
-    let n = name.map(wide);
-    let v = wide(value);
-    // SAFETY: k、n、v 都是以 0 结尾的 UTF-16，调用期间都活着；长度按字节算、含结尾的 0；名字为空时传空指针表示默认值
-    let rc = unsafe {
+    let subkey_wide = wide(subkey);
+    let name_wide = name.map(wide);
+    let value_wide = wide(value);
+    // SAFETY: 三个都是以 0 结尾的 UTF-16，调用期间都活着；长度按字节算、含结尾的 0；名字为空时传空指针表示默认值
+    let status = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
-            k.as_ptr(),
-            n.as_ref().map_or(ptr::null(), |n| n.as_ptr()),
+            subkey_wide.as_ptr(),
+            name_wide.as_ref().map_or(ptr::null(), |n| n.as_ptr()),
             REG_SZ,
-            v.as_ptr().cast(),
-            (v.len() * 2) as u32,
+            value_wide.as_ptr().cast(),
+            (value_wide.len() * 2) as u32,
         )
     };
-    anyhow::ensure!(rc == ERROR_SUCCESS, "写注册表 {subkey} 失败（{rc}）");
+    anyhow::ensure!(
+        status == ERROR_SUCCESS,
+        "写注册表 {subkey} 失败（{status}）"
+    );
     Ok(())
 }
 
 /// 注册协议和通知应用 ID。返回 true 表示自己的应用 ID 可用。
 pub fn register(data_root: &Path) -> bool {
     let exe = match env::current_exe() {
-        Ok(p) => p,
+        Ok(path) => path,
         Err(e) => {
             tracing::warn!("拿不到 exe 路径，点通知跳转不可用: {e}");
             return false;
@@ -50,7 +53,7 @@ pub fn register(data_root: &Path) -> bool {
     let exe = exe.display().to_string();
     let scheme = SCHEME;
     let base = format!(r"Software\Classes\{scheme}");
-    let proto = (|| -> anyhow::Result<()> {
+    let protocol = (|| -> anyhow::Result<()> {
         set_str(&base, None, "URL:差评监控")?;
         set_str(&base, Some("URL Protocol"), "")?;
         set_str(
@@ -65,7 +68,7 @@ pub fn register(data_root: &Path) -> bool {
         )?;
         Ok(())
     })();
-    if let Err(e) = &proto {
+    if let Err(e) = &protocol {
         tracing::warn!("注册 {scheme}:// 协议失败，点通知不会跳转: {e:#}");
     }
 
@@ -97,9 +100,10 @@ pub fn forward(data_root: &Path, uri: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
     // SAFETY: 只传常量，不涉及内存
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    let tmp = data_root.join("activate.txt.tmp");
-    let r = fs::write(&tmp, uri).and_then(|_| fs::rename(&tmp, mailbox(data_root)));
-    match r {
+    let temporary = data_root.join("activate.txt.tmp");
+    let written =
+        fs::write(&temporary, uri).and_then(|_| fs::rename(&temporary, mailbox(data_root)));
+    match written {
         Ok(()) => tracing::info!("已转交给正在运行的实例: {uri}"),
         Err(e) => tracing::warn!("转交失败: {e}"),
     }
@@ -107,10 +111,10 @@ pub fn forward(data_root: &Path, uri: &str) {
 
 /// 正在运行的实例：取走信箱里的链接
 pub fn take(data_root: &Path) -> Option<String> {
-    let p = mailbox(data_root);
-    let s = fs::read_to_string(&p).ok()?;
-    let _ = fs::remove_file(&p);
-    Some(s)
+    let path = mailbox(data_root);
+    let uri = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    Some(uri)
 }
 
 /// 启动时清掉上次残留的请求
@@ -119,13 +123,13 @@ pub fn clear(data_root: &Path) {
 }
 
 /// 把主窗口提到最前（需要当前进程有前台权限：用户点了托盘 / 通知时才有）
-pub fn bring_to_front(w: &slint::Window) {
+pub fn bring_to_front(window: &slint::Window) {
     use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
     use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(h) = w.window_handle().window_handle()
-        && let RawWindowHandle::Win32(h) = h.as_raw()
+    if let Ok(handle) = window.window_handle().window_handle()
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
     {
         // SAFETY: hwnd 是 Slint 主窗口现在的句柄，窗口还在；句柄无效时系统只是返回失败
-        unsafe { SetForegroundWindow(h.hwnd.get() as HWND) };
+        unsafe { SetForegroundWindow(win32.hwnd.get() as HWND) };
     }
 }

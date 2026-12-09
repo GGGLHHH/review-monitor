@@ -90,16 +90,19 @@ enabled = ["toast"]
 
 ```
 crates/core/   业务逻辑（纯 Rust，有单元测试）
-  parse.rs     解析接口返回
-  rules.rs     差评判定
-  store.rs     SQLite：评价去重、发件箱
-  schedule.rs  间隔、抖动、退避、查询时间窗
-  config.rs    配置读写和校验
-  poller.rs    轮询状态机（通过 Transport trait 发请求，可脱离界面和网络测试）
-  http.rs      直接请求经营宝接口（Windows、安卓共用）
-  cred.rs      登录 cookie 的保存和更新
-  browse.rs    评价页的筛选、解析和回复（目前只有安卓版有这个页面）
-  notify/      推送抽象层和 Windows 通知
+  list_page.rs        解析轮询用的评价列表（parse_error.rs、text.rs 是解析共用的错误和文本清洗）
+  rules.rs            差评判定
+  store.rs            SQLite：评价去重、发件箱
+  schedule.rs         间隔、抖动、退避；time_range.rs 查询时间窗
+  config.rs           配置读写和校验
+  poller.rs           轮询状态机（通过 Transport trait 发请求，可脱离界面和网络测试）
+  call.rs             要发的接口请求，拼成 http_request.rs 的 HttpRequest
+  client.rs           直接请求经营宝接口（Windows、安卓共用）；thread_transport.rs 在后台线程里发
+  credentials.rs      登录 cookie 的保存和更新
+  filter_group.rs     评价页的筛选；feedback_page.rs 解析；stars.rs 按星细筛；reply.rs 回复
+                      （目前只有安卓版有评价页）
+  activation.rs       点通知跳转的 review-monitor:// 链接
+  notify/             推送抽象层和 Windows 通知
 crates/app/    Slint 界面 + wry 内嵌 WebView + 托盘
   webview.rs   WebView 只管登录界面和定位评价
   harvest.rs   什么时候把网页里的登录 cookie 交给 poller
@@ -128,8 +131,8 @@ web/login.js   安卓：注入登录页，代填账号密码和短信验证码
 
    `send` 返回 `Err` 时发件箱会自动重试，不用自己写重试。
 
-2. 在 `notify/mod.rs` 的 `Dispatcher::build` 里加一个分支：`"sms" => v.push(Box::new(SmsNotifier { .. }))`。
-3. 在 `config.rs` 的 `KNOWN_NOTIFIERS` 里加上 `"sms"`；如果需要账号、手机号之类的配置，在 `NotifyCfg` 里加字段（带 `#[serde(default)]`，老配置文件才读得进来）。
+2. 在 `notify/dispatcher.rs` 的 `Dispatcher::build` 里加一个分支：`"sms" => notifiers.push(Box::new(SmsNotifier { .. }))`。
+3. 在 `config.rs` 的 `KNOWN_NOTIFIERS` 里加上 `"sms"`；如果需要账号、手机号之类的配置，在 `NotifyConfig` 里加字段（带 `#[serde(default)]`，老配置文件才读得进来）。
 4. 设置页（`crates/app/ui/settings.slint` 的「推送渠道」一节，和 `main.rs` 里的 `settings_to_ui` / `settings_from_ui`）加一个开关。
 
 新差评会给每个启用的渠道各建一条发件箱记录，一个渠道失败不影响其他渠道。

@@ -5,13 +5,20 @@
 //! 登录完把 cookie 交给 [`Engine::set_credentials`]，然后就可以把 WebView 销毁。
 //! 主线程上定时调 `tick()` 驱动轮询。业务逻辑全部在 rm-core 里。
 use chrono::Local;
-use rm_core::activate::{self, Activation};
-use rm_core::config::Config;
-use rm_core::http::{Client, HttpReply, ThreadTransport};
-use rm_core::notify::{Alert, AlertKind, Dispatcher, Notifier, fmt_star};
-use rm_core::poller::{self, Login, Poller};
-use rm_core::store::Store;
-use rm_core::{Platform, browse};
+use rm_core::activation::Activation;
+use rm_core::call::Call;
+use rm_core::client::Client;
+use rm_core::config::{Config, LoadedConfig};
+use rm_core::feedback::Feedback;
+use rm_core::feedback_page::FeedbackPage;
+use rm_core::http_reply::{HttpFailure, HttpReply};
+use rm_core::login::Login;
+use rm_core::notify::{Alert, AlertKind, Dispatcher, Notifier};
+use rm_core::poller::Poller;
+use rm_core::stars::{self, fmt_star};
+use rm_core::store::{ReviewFilter, Store};
+use rm_core::thread_transport::ThreadTransport;
+use rm_core::{Platform, ReviewKey, filter_group, reply, site};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -44,8 +51,8 @@ pub struct AlertInfo {
     pub review_key: String,
 }
 
-fn kind_name(k: AlertKind) -> &'static str {
-    match k {
+fn kind_name(kind: AlertKind) -> &'static str {
+    match kind {
         AlertKind::NewBadReview => "new_bad_review",
         AlertKind::LoginLost => "login_lost",
         AlertKind::LoginRestored => "login_restored",
@@ -54,13 +61,13 @@ fn kind_name(k: AlertKind) -> &'static str {
 }
 
 impl From<&Alert> for AlertInfo {
-    fn from(a: &Alert) -> Self {
+    fn from(alert: &Alert) -> Self {
         Self {
-            kind: kind_name(a.kind).into(),
-            title: a.title.clone(),
-            body: a.body.clone(),
-            launch_uri: activate::for_alert(a).uri(),
-            review_key: a.review_key.clone().unwrap_or_default(),
+            kind: kind_name(alert.kind).into(),
+            title: alert.title.clone(),
+            body: alert.body.clone(),
+            launch_uri: Activation::from(alert).uri(),
+            review_key: alert.review_key.clone().unwrap_or_default(),
         }
     }
 }
@@ -71,9 +78,9 @@ impl Notifier for HostNotifier {
     fn id(&self) -> &'static str {
         "toast"
     }
-    fn send(&self, a: &Alert) -> anyhow::Result<()> {
+    fn send(&self, alert: &Alert) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.0.notify(a.into()),
+            self.0.notify(alert.into()),
             "系统通知没有发出（可能没有通知权限）"
         );
         Ok(())
@@ -129,30 +136,30 @@ pub struct FilterGroupInfo {
 #[uniffi::export]
 #[must_use]
 pub fn review_star_options(is_mt: bool, band: String) -> Vec<u8> {
-    let p = if is_mt {
+    let platform = if is_mt {
         Platform::Meituan
     } else {
         Platform::Dianping
     };
-    browse::stars_in_band(p, &band)
+    stars::stars_in_band(platform, &band)
 }
 
 /// 该平台网页版上的筛选项（顺序同网页）
 #[uniffi::export]
 #[must_use]
 pub fn review_filters(is_mt: bool) -> Vec<FilterGroupInfo> {
-    let p = if is_mt {
+    let platform = if is_mt {
         Platform::Meituan
     } else {
         Platform::Dianping
     };
-    browse::filter_groups(p)
+    filter_group::filter_groups(platform)
         .into_iter()
-        .map(|g| FilterGroupInfo {
-            key: g.key.into(),
-            label: g.label.into(),
-            options: g.options.into_iter().map(String::from).collect(),
-            default_value: g.default.into(),
+        .map(|group| FilterGroupInfo {
+            key: group.key.into(),
+            label: group.label.into(),
+            options: group.options.into_iter().map(String::from).collect(),
+            default_value: group.default.into(),
         })
         .collect()
 }
@@ -212,35 +219,35 @@ pub struct FeedbackPageInfo {
     pub items: Vec<FeedbackInfo>,
 }
 
-impl From<browse::Feedback> for FeedbackInfo {
-    fn from(f: browse::Feedback) -> Self {
+impl From<Feedback> for FeedbackInfo {
+    fn from(feedback: Feedback) -> Self {
         Self {
-            key: f.key,
-            is_mt: f.platform == Platform::Meituan,
-            feedback_id: f.feedback_id,
-            user_name: f.user_name,
-            star: format!("{}★", fmt_star(f.star)),
-            star_value: f.star,
-            sub_scores: f.sub_scores,
-            time: f.time,
-            content: f.content,
-            pictures: f.pictures,
-            pictures_full: f.pictures_full,
-            video_count: f.video_count,
-            source: f.source,
-            deal_name: f.deal_name,
-            returned_customer: f.returned_customer,
-            replied: f.replied,
-            replies: f
+            key: feedback.key,
+            is_mt: feedback.platform == Platform::Meituan,
+            feedback_id: feedback.feedback_id,
+            user_name: feedback.user_name,
+            star: format!("{}★", fmt_star(feedback.star)),
+            star_value: feedback.star,
+            sub_scores: feedback.sub_scores,
+            time: feedback.time,
+            content: feedback.content,
+            pictures: feedback.pictures,
+            pictures_full: feedback.pictures_full,
+            video_count: feedback.video_count,
+            source: feedback.source,
+            deal_name: feedback.deal_name,
+            returned_customer: feedback.returned_customer,
+            replied: feedback.replied,
+            replies: feedback
                 .replies
                 .into_iter()
-                .map(|r| ReplyInfo {
-                    reply_id: r.reply_id,
-                    follow_id: r.follow_id,
-                    from_merchant: r.from_merchant,
-                    name: r.name,
-                    content: r.content,
-                    time: r.time,
+                .map(|reply| ReplyInfo {
+                    reply_id: reply.reply_id,
+                    follow_id: reply.follow_id,
+                    from_merchant: reply.from_merchant,
+                    name: reply.name,
+                    content: reply.content,
+                    time: reply.time,
                 })
                 .collect(),
         }
@@ -265,47 +272,47 @@ pub struct Settings {
 }
 
 impl From<&Config> for Settings {
-    fn from(c: &Config) -> Self {
+    fn from(config: &Config) -> Self {
         Self {
-            interval_minutes: c.poll.interval_minutes,
-            jitter_percent: c.poll.jitter_percent,
-            overlap_minutes: c.poll.overlap_minutes,
-            first_run_lookback_hours: c.poll.first_run_lookback_hours,
-            max_pages: c.poll.max_pages,
-            meituan_max_star: c.rules.meituan_max_star,
-            dianping_max_star: c.rules.dianping_max_star,
-            meituan_on: c.rules.platforms.contains(&Platform::Meituan),
-            dianping_on: c.rules.platforms.contains(&Platform::Dianping),
-            only_unreplied: c.rules.only_unreplied,
-            alert_existing_on_first_run: c.rules.alert_existing_on_first_run,
-            notify_on: c.notify.enabled.iter().any(|n| n == "toast"),
+            interval_minutes: config.poll.interval_minutes,
+            jitter_percent: config.poll.jitter_percent,
+            overlap_minutes: config.poll.overlap_minutes,
+            first_run_lookback_hours: config.poll.first_run_lookback_hours,
+            max_pages: config.poll.max_pages,
+            meituan_max_star: config.rules.meituan_max_star,
+            dianping_max_star: config.rules.dianping_max_star,
+            meituan_on: config.rules.platforms.contains(&Platform::Meituan),
+            dianping_on: config.rules.platforms.contains(&Platform::Dianping),
+            only_unreplied: config.rules.only_unreplied,
+            alert_existing_on_first_run: config.rules.alert_existing_on_first_run,
+            notify_on: config.notify.enabled.iter().any(|n| n == "toast"),
         }
     }
 }
 
-fn apply_settings(base: &Config, s: &Settings) -> Config {
-    let mut c = base.clone();
-    c.poll.interval_minutes = s.interval_minutes;
-    c.poll.jitter_percent = s.jitter_percent;
-    c.poll.overlap_minutes = s.overlap_minutes;
-    c.poll.first_run_lookback_hours = s.first_run_lookback_hours;
-    c.poll.max_pages = s.max_pages;
-    c.rules.meituan_max_star = (s.meituan_max_star * 2.0).round() / 2.0;
-    c.rules.dianping_max_star = (s.dianping_max_star * 2.0).round() / 2.0;
-    c.rules.platforms = Platform::ALL
+fn apply_settings(base: &Config, settings: &Settings) -> Config {
+    let mut config = base.clone();
+    config.poll.interval_minutes = settings.interval_minutes;
+    config.poll.jitter_percent = settings.jitter_percent;
+    config.poll.overlap_minutes = settings.overlap_minutes;
+    config.poll.first_run_lookback_hours = settings.first_run_lookback_hours;
+    config.poll.max_pages = settings.max_pages;
+    config.rules.meituan_max_star = (settings.meituan_max_star * 2.0).round() / 2.0;
+    config.rules.dianping_max_star = (settings.dianping_max_star * 2.0).round() / 2.0;
+    config.rules.platforms = Platform::ALL
         .into_iter()
-        .filter(|p| match p {
-            Platform::Meituan => s.meituan_on,
-            Platform::Dianping => s.dianping_on,
+        .filter(|platform| match platform {
+            Platform::Meituan => settings.meituan_on,
+            Platform::Dianping => settings.dianping_on,
         })
         .collect();
-    c.rules.only_unreplied = s.only_unreplied;
-    c.rules.alert_existing_on_first_run = s.alert_existing_on_first_run;
-    c.notify.enabled.retain(|n| n != "toast");
-    if s.notify_on {
-        c.notify.enabled.insert(0, "toast".into());
+    config.rules.only_unreplied = settings.only_unreplied;
+    config.rules.alert_existing_on_first_run = settings.alert_existing_on_first_run;
+    config.notify.enabled.retain(|n| n != "toast");
+    if settings.notify_on {
+        config.notify.enabled.insert(0, "toast".into());
     }
-    c
+    config
 }
 
 /// 点通知打开的链接解析结果
@@ -321,22 +328,20 @@ pub struct Launch {
 #[uniffi::export]
 #[must_use]
 pub fn parse_launch(uri: String) -> Option<Launch> {
-    Some(launch_of(&activate::parse(&uri)?))
+    let activation: Activation = uri.parse().ok()?;
+    Some(launch_of(&activation))
 }
 
 /// 列表里点卡片：和点通知走同一条路
 #[uniffi::export]
 #[must_use]
 pub fn launch_for_review(key: String) -> Option<Launch> {
-    let (platform, feedback_id) = activate::split_key(&key)?;
-    Some(launch_of(&Activation::Review {
-        platform,
-        feedback_id,
-    }))
+    let review_key: ReviewKey = key.parse().ok()?;
+    Some(launch_of(&Activation::Review(review_key)))
 }
 
-fn launch_of(a: &Activation) -> Launch {
-    match a {
+fn launch_of(activation: &Activation) -> Launch {
+    match activation {
         Activation::Open => Launch {
             kind: "open".into(),
             review_key: String::new(),
@@ -346,9 +351,9 @@ fn launch_of(a: &Activation) -> Launch {
             kind: "backend".into(),
             review_key: String::new(),
         },
-        Activation::Review { .. } => Launch {
+        Activation::Review(key) => Launch {
             kind: "review".into(),
-            review_key: a.review_key().unwrap_or_default(),
+            review_key: key.to_string(),
         },
     }
 }
@@ -357,7 +362,7 @@ fn launch_of(a: &Activation) -> Launch {
 #[uniffi::export]
 #[must_use]
 pub fn start_url() -> String {
-    poller::START_URL.into()
+    site::START_URL.into()
 }
 
 /// 不改配置，只校验；返回中文错误，合法返回空列表
@@ -404,26 +409,29 @@ struct Inner {
     net: ThreadTransport,
     host: Arc<dyn Host>,
     config_path: PathBuf,
-    cfg_warn: Option<String>,
+    config_warning: Option<String>,
 }
 
 impl Inner {
     /// 从数据目录读配置、打开数据库。要紧的状态都在磁盘上，内存里的随时可以丢掉重建
-    fn open(dir: &Path, host: Arc<dyn Host>) -> anyhow::Result<Self> {
-        let config_path = dir.join("config.toml");
-        let (cfg, cfg_warn) = Config::load_or_default(&config_path);
-        if let Some(w) = &cfg_warn {
-            tracing::warn!("{w}");
+    fn open(directory: &Path, host: Arc<dyn Host>) -> anyhow::Result<Self> {
+        let config_path = directory.join("config.toml");
+        let LoadedConfig {
+            config,
+            warning: config_warning,
+        } = Config::load_or_default(&config_path);
+        if let Some(warning) = &config_warning {
+            tracing::warn!("{warning}");
         }
-        let store = Store::open(&dir.join("data.db"))?;
-        let disp = dispatcher(&cfg, &host);
-        let poller = Poller::new(cfg, store, disp, mono_now());
+        let store = Store::open(&directory.join("data.db"))?;
+        let dispatcher = build_dispatcher(&config, &host);
+        let poller = Poller::new(config, store, dispatcher, mono_now());
         Ok(Self {
             poller,
             net: ThreadTransport::default(),
             host,
             config_path,
-            cfg_warn,
+            config_warning,
         })
     }
 }
@@ -432,7 +440,7 @@ impl Inner {
 pub struct Engine {
     inner: Mutex<Inner>,
     /// 锁中毒后从这里重建 Inner
-    data_dir: PathBuf,
+    data_directory: PathBuf,
     host: Arc<dyn Host>,
     /// 评价页的查询用：在调用方的线程里同步发，不经过轮询，也不占着 inner 的锁
     client: Client,
@@ -445,7 +453,13 @@ const BROWSE_PAGE_SIZE: u32 = 20;
 fn mono_now() -> Instant {
     use std::sync::OnceLock;
     use std::time::Duration;
-    static BASE: OnceLock<(Instant, Option<Duration>)> = OnceLock::new();
+    /// 第一次调用时记下的两个时钟读数，之后都按 BOOTTIME 走过的时间往 instant 上加
+    #[derive(Clone, Copy)]
+    struct ClockOrigin {
+        instant: Instant,
+        boottime: Option<Duration>,
+    }
+    static ORIGIN: OnceLock<ClockOrigin> = OnceLock::new();
     #[cfg_attr(
         target_os = "android",
         expect(unsafe_code, reason = "CLOCK_BOOTTIME 只能用 libc 读")
@@ -453,20 +467,23 @@ fn mono_now() -> Instant {
     fn boottime() -> Option<Duration> {
         #[cfg(target_os = "android")]
         {
-            let mut ts = libc::timespec {
+            let mut time = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            // SAFETY: ts 是本函数里的可写变量，clock_gettime 只往里写一个 timespec
-            if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
-                return Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
+            // SAFETY: time 是本函数里的可写变量，clock_gettime 只往里写一个 timespec
+            if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } == 0 {
+                return Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32));
             }
         }
         None
     }
-    let (t0, b0) = *BASE.get_or_init(|| (Instant::now(), boottime()));
-    match (b0, boottime()) {
-        (Some(b0), Some(b)) => t0 + b.saturating_sub(b0),
+    let origin = *ORIGIN.get_or_init(|| ClockOrigin {
+        instant: Instant::now(),
+        boottime: boottime(),
+    });
+    match (origin.boottime, boottime()) {
+        (Some(start), Some(current)) => origin.instant + current.saturating_sub(start),
         _ => Instant::now(),
     }
 }
@@ -475,17 +492,17 @@ fn now_ms() -> i64 {
     Local::now().timestamp_millis()
 }
 
-fn dispatcher(cfg: &Config, host: &Arc<dyn Host>) -> Dispatcher {
-    let mut v: Vec<Box<dyn Notifier>> = Vec::new();
-    if cfg.notify.enabled.iter().any(|n| n == "toast") {
-        v.push(Box::new(HostNotifier(host.clone())));
+fn build_dispatcher(config: &Config, host: &Arc<dyn Host>) -> Dispatcher {
+    let mut notifiers: Vec<Box<dyn Notifier>> = Vec::new();
+    if config.notify.enabled.iter().any(|n| n == "toast") {
+        notifiers.push(Box::new(HostNotifier(host.clone())));
     }
-    Dispatcher::new(v)
+    Dispatcher::new(notifiers)
 }
 
 static LOG: Once = Once::new();
 
-fn init_logging(dir: &Path) {
+fn init_logging(directory: &Path) {
     LOG.call_once(|| {
         use tracing_subscriber::prelude::*;
         use tracing_subscriber::{EnvFilter, fmt};
@@ -495,71 +512,73 @@ fn init_logging(dir: &Path) {
             .filename_prefix("review-monitor")
             .filename_suffix("log")
             .max_log_files(14)
-            .build(dir.join("logs"))
+            .build(directory.join("logs"))
             .ok()
             .map(|a| fmt::layer().with_writer(Mutex::new(a)).with_ansi(false));
-        let reg = tracing_subscriber::registry().with(filter).with(file);
+        let registry = tracing_subscriber::registry().with(filter).with(file);
         #[cfg(target_os = "android")]
-        let reg = reg.with(
+        let registry = registry.with(
             paranoid_android::layer("RM.Core")
                 .with_ansi(false)
                 .without_time(),
         );
-        let _ = reg.try_init();
+        let _ = registry.try_init();
     });
 }
 
-fn fail(m: &str) -> EngineError {
-    EngineError::Failed { msg: m.into() }
+fn fail(message: &str) -> EngineError {
+    EngineError::Failed {
+        msg: message.into(),
+    }
 }
 
 impl Engine {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        if let Ok(g) = self.inner.lock() {
-            return g;
+        if let Ok(guard) = self.inner.lock() {
+            return guard;
         }
         // 某次调用持锁时 panic 了：里面的状态可能只改了一半，不读它。评价、发件箱、登录 cookie、配置都在磁盘上，
         // 整份从磁盘重建；丢掉的只是进行中的这一轮检查，下一拍重新开始。重建也失败就再 panic，下次调用再试
         tracing::error!("Engine 的锁中毒了（之前有调用 panic），从磁盘重建状态");
         self.inner.clear_poison();
-        let mut g = self
+        let mut guard = self
             .inner
             .lock()
             .expect("刚清掉中毒标记，没有别的调用会在这一瞬间 panic");
-        match Inner::open(&self.data_dir, self.host.clone()) {
-            Ok(fresh) => *g = fresh,
+        match Inner::open(&self.data_directory, self.host.clone()) {
+            Ok(fresh) => *guard = fresh,
             Err(e) => panic!("从磁盘重建 Engine 失败: {e:#}"),
         }
-        g
+        guard
     }
 
     /// 评价页自己发的请求：拿一份当前 cookie，在调用方线程里同步发（不占着锁），
     /// 回来后把续发的 cookie 记下；没登录、登录失效、网络错误都在这里变成中文错误。
     fn direct(
         &self,
-        req_id: &str,
-        make: impl FnOnce(&Inner) -> Result<poller::Call, EngineError>,
+        request_id: &str,
+        make: impl FnOnce(&Inner) -> Result<Call, EngineError>,
     ) -> Result<HttpReply, EngineError> {
-        let req = {
-            let g = self.lock();
-            if !g.poller.has_credentials() {
+        let request = {
+            let inner = self.lock();
+            if !inner.poller.has_credentials() {
                 return Err(fail("还没登录"));
             }
-            make(&g)?.to_http(g.poller.credentials(), now_ms())
+            make(&inner)?.to_http(inner.poller.credentials(), now_ms())
         };
-        let reply = self.client.call(req_id, &req);
+        let reply = self.client.call(request_id, &request);
         {
             // 请求编号对不上轮询的，on_reply 只会记 cookie，不影响轮询
-            let mut g = self.lock();
-            g.poller.on_reply(&reply, mono_now(), now_ms());
-            if reply.error.is_none() && browse::is_login_lost(reply.status, &reply.body) {
-                g.poller.check_now(mono_now());
+            let mut inner = self.lock();
+            inner.poller.on_reply(&reply, mono_now(), now_ms());
+            if reply.error.is_none() && reply.is_login_lost() {
+                inner.poller.check_now(mono_now());
                 return Err(fail("登录已失效，正在重新检查登录"));
             }
         }
-        match &reply.error {
-            Some(e) if e == "timeout" => Err(fail("经营宝没有响应（超时），稍后再试")),
-            Some(_) => Err(fail("连不上经营宝，检查一下网络")),
+        match reply.error {
+            Some(HttpFailure::Timeout) => Err(fail("经营宝没有响应（超时），稍后再试")),
+            Some(HttpFailure::Network) => Err(fail("连不上经营宝，检查一下网络")),
             None => Ok(reply),
         }
     }
@@ -570,14 +589,14 @@ impl Engine {
     /// data_dir：应用私有目录（Context.filesDir），里面放 config.toml、data.db、logs/
     #[uniffi::constructor]
     pub fn new(data_dir: String, host: Arc<dyn Host>) -> Result<Arc<Self>, EngineError> {
-        let dir = PathBuf::from(data_dir);
-        fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
-        init_logging(&dir);
-        let inner = Inner::open(&dir, host.clone())?;
-        tracing::info!("Engine 启动，数据目录 {}", dir.display());
+        let directory = PathBuf::from(data_dir);
+        fs::create_dir_all(&directory).map_err(anyhow::Error::from)?;
+        init_logging(&directory);
+        let inner = Inner::open(&directory, host.clone())?;
+        tracing::info!("Engine 启动，数据目录 {}", directory.display());
         Ok(Arc::new(Self {
             inner: Mutex::new(inner),
-            data_dir: dir,
+            data_directory: directory,
             host,
             client: Client::default(),
         }))
@@ -595,9 +614,9 @@ impl Engine {
         let mut stars = q.stars.clone();
         stars.sort_unstable();
         stars.dedup();
-        stars.retain(|s| (1..=5).contains(s));
-        let reply = self.direct("browse", |g| {
-            let Some(poi) = g.poller.cached_pois().into_iter().next() else {
+        stars.retain(|star| (1..=5).contains(star));
+        let reply = self.direct("browse", |inner| {
+            let Some(poi) = inner.poller.cached_pois().into_iter().next() else {
                 return Err(fail("还没取到门店，等第一次检查完成再试"));
             };
             let mut picked: BTreeMap<String, String> = q.filters.into_iter().collect();
@@ -607,9 +626,9 @@ impl Engine {
                 .unwrap_or_else(|| "全部".into());
             picked.insert(
                 "starType".into(),
-                browse::star_band_for(platform, &band, &stars),
+                stars::star_band_for(platform, &band, &stars),
             );
-            let body = browse::list_body(
+            let body = filter_group::list_body(
                 platform,
                 &poi,
                 page,
@@ -617,7 +636,7 @@ impl Engine {
                 &picked,
                 Local::now(),
             );
-            Ok(poller::Call::List { platform, body })
+            Ok(Call::List { platform, body })
         })?;
         if reply.status != Some(200) {
             return Err(fail(&format!(
@@ -625,15 +644,14 @@ impl Engine {
                 reply.status.unwrap_or(0)
             )));
         }
-        let p = browse::parse_page(platform, &reply.body, Local::now())
+        let feedback_page = FeedbackPage::from_json(platform, &reply.body, Local::now())
             .map_err(|e| fail(&e.to_string()))?;
-        let scanned = p.items.len() as u32;
-        let items = p
-            .items
-            .into_iter()
-            .filter(|f| stars.is_empty() || stars.contains(&browse::star_bucket(f.star)));
+        let scanned = feedback_page.items.len() as u32;
+        let items = feedback_page.items.into_iter().filter(|feedback| {
+            stars.is_empty() || stars.contains(&stars::star_bucket(feedback.star))
+        });
         Ok(FeedbackPageInfo {
-            total: p.total,
+            total: feedback_page.total,
             page,
             page_size: BROWSE_PAGE_SIZE,
             scanned,
@@ -644,24 +662,24 @@ impl Engine {
     /// 回复一条评价（key 形如 `dp:3550270840`）。**写操作，回复会公开显示在美团 / 点评上**，
     /// 只能由用户在评价页亲手点「发送」触发。会阻塞到接口返回，要在后台线程里调。成功返回空，失败返回中文原因。
     pub fn reply_review(&self, key: String, content: String) -> Result<(), EngineError> {
-        let (platform, feedback_id) =
-            activate::split_key(&key).ok_or_else(|| fail("评价编号不对"))?;
-        let body = browse::reply_body(platform, feedback_id, &content).map_err(|e| fail(&e))?;
-        let reply = self.direct("reply", |_| Ok(poller::Call::Reply { body }))?;
-        browse::reply_outcome(reply.status, &reply.body).map_err(|e| fail(&e))?;
+        let review_key: ReviewKey = key.parse().map_err(|_| fail("评价编号不对"))?;
+        let body = reply::reply_body(review_key, &content).map_err(|e| fail(&e))?;
+        let outcome = self.direct("reply", |_| Ok(Call::Reply { body }))?;
+        reply::reply_outcome(outcome.status, &outcome.body).map_err(|e| fail(&e))?;
         tracing::info!("已回复评价 {key}（{} 字）", content.trim().chars().count());
         Ok(())
     }
 
     /// 主线程上每 0.5–1 秒调一次：收已经回来的接口结果，到点了就发下一个请求（请求在后台线程里跑，不阻塞）
     pub fn tick(&self) {
-        let mut g = self.lock();
-        let Inner { poller, net, .. } = &mut *g;
-        let (now, ms) = (mono_now(), now_ms());
-        for r in net.drain() {
-            poller.on_reply(&r, now, ms);
+        let mut inner = self.lock();
+        let Inner { poller, net, .. } = &mut *inner;
+        let now = mono_now();
+        let wall_clock_ms = now_ms();
+        for reply in net.drain() {
+            poller.on_reply(&reply, now, wall_clock_ms);
         }
-        poller.tick(net, now, ms);
+        poller.tick(net, now, wall_clock_ms);
     }
 
     /// 登录网页里取到的 cookie（`CookieManager.getCookie` 的原样输出，含 httpOnly）和网页的 UA。
@@ -687,33 +705,33 @@ impl Engine {
     }
 
     pub fn status(&self) -> StatusInfo {
-        let g = self.lock();
-        let st = &g.poller.status;
-        let mut banner = g.cfg_warn.clone().unwrap_or_default();
-        if let Ok(n) = g.poller.store.gave_up_count()
-            && n > 0
+        let inner = self.lock();
+        let status = &inner.poller.status;
+        let mut banner = inner.config_warning.clone().unwrap_or_default();
+        if let Ok(count) = inner.poller.store.gave_up_count()
+            && count > 0
         {
             if !banner.is_empty() {
                 banner.push_str("  ");
             }
-            let _ = write!(banner, "有 {n} 条通知多次发送失败已放弃。");
+            let _ = write!(banner, "有 {count} 条通知多次发送失败已放弃。");
         }
         StatusInfo {
-            login: match st.login {
+            login: match status.login {
                 Login::Unknown => 0,
                 Login::In => 1,
                 Login::Out => 2,
             },
-            busy: st.busy,
-            message: st.message.clone(),
-            last_ok: st
+            busy: status.busy,
+            message: status.message.clone(),
+            last_ok: status
                 .last_ok
-                .map(|t| format!("上次成功 {}", t.format("%m-%d %H:%M")))
+                .map(|at| format!("上次成功 {}", at.format("%m-%d %H:%M")))
                 .unwrap_or_default(),
-            last_ok_ms: st.last_ok.map(|t| t.timestamp_millis()).unwrap_or(0),
-            next_in_secs: match (st.login, st.next_at) {
+            last_ok_ms: status.last_ok.map_or(0, |at| at.timestamp_millis()),
+            next_in_secs: match (status.login, status.next_at) {
                 (Login::Out, _) | (_, None) => -1,
-                (_, Some(t)) => t.saturating_duration_since(mono_now()).as_secs() as i64,
+                (_, Some(at)) => at.saturating_duration_since(mono_now()).as_secs() as i64,
             },
             banner,
         }
@@ -721,25 +739,31 @@ impl Engine {
 
     /// 列表；only_bad=true 只看差评
     pub fn reviews(&self, only_bad: bool, limit: u32) -> Vec<ReviewRow> {
-        let g = self.lock();
-        g.poller
+        let filter = if only_bad {
+            ReviewFilter::BadOnly
+        } else {
+            ReviewFilter::All
+        };
+        let inner = self.lock();
+        inner
+            .poller
             .store
-            .recent(limit, only_bad)
+            .recent(limit, filter)
             .unwrap_or_default()
             .into_iter()
-            .map(|s| {
-                let r = s.review;
+            .map(|stored| {
+                let review = stored.review;
                 ReviewRow {
-                    key: r.key,
-                    platform: r.platform.label().into(),
-                    is_mt: r.platform == Platform::Meituan,
-                    star: format!("{}★", fmt_star(r.star)),
-                    time: r.add_time.format("%m-%d %H:%M").to_string(),
-                    content: r.content,
-                    source: r.source,
-                    replied: r.replied,
-                    bad: s.is_bad,
-                    read: s.read,
+                    key: review.key,
+                    platform: review.platform.label().into(),
+                    is_mt: review.platform == Platform::Meituan,
+                    star: format!("{}★", fmt_star(review.star)),
+                    time: review.add_time.format("%m-%d %H:%M").to_string(),
+                    content: review.content,
+                    source: review.source,
+                    replied: review.replied,
+                    bad: stored.is_bad,
+                    read: stored.read,
                 }
             })
             .collect()
@@ -750,17 +774,22 @@ impl Engine {
     }
 
     pub fn set_read(&self, key: String, read: bool) {
-        let mut g = self.lock();
-        if let Err(e) = g.poller.store.set_read(&key, read) {
+        let mut inner = self.lock();
+        let result = if read {
+            inner.poller.store.mark_read(&key)
+        } else {
+            inner.poller.store.mark_unread(&key)
+        };
+        if let Err(e) = result {
             tracing::warn!("改已读失败 {key}: {e:#}");
         }
-        g.poller.list_dirty = true;
+        inner.poller.list_dirty = true;
     }
 
     pub fn mark_all_read(&self) {
-        let mut g = self.lock();
-        let _ = g.poller.store.mark_all_read();
-        g.poller.list_dirty = true;
+        let mut inner = self.lock();
+        let _ = inner.poller.store.mark_all_read();
+        inner.poller.list_dirty = true;
     }
 
     /// 列表要不要刷新（取一次就清掉）
@@ -779,13 +808,13 @@ impl Engine {
 
     /// 保存设置；成功返回空串，失败返回中文原因（不保存）
     pub fn save_settings(&self, s: Settings) -> String {
-        let mut g = self.lock();
-        let cfg = apply_settings(g.poller.config(), &s);
-        match cfg.save(&g.config_path) {
+        let mut inner = self.lock();
+        let config = apply_settings(inner.poller.config(), &s);
+        match config.save(&inner.config_path) {
             Ok(()) => {
-                let disp = dispatcher(&cfg, &g.host);
-                g.poller.set_config(cfg, disp, mono_now());
-                g.cfg_warn = None;
+                let dispatcher = build_dispatcher(&config, &inner.host);
+                inner.poller.set_config(config, dispatcher, mono_now());
+                inner.config_warning = None;
                 tracing::info!("设置已保存");
                 String::new()
             }
@@ -795,20 +824,18 @@ impl Engine {
 
     /// 发一条系统提醒（不走发件箱），比如「仍在后台运行」
     pub fn system_alert(&self, title: String, body: String) {
-        let g = self.lock();
-        let a = Alert::system(AlertKind::LoginRestored, title, body);
-        let _ = HostNotifier(g.host.clone()).send(&a);
+        let inner = self.lock();
+        let alert = Alert::system(AlertKind::LoginRestored, title, body);
+        let _ = HostNotifier(inner.host.clone()).send(&alert);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as M;
-
     #[derive(Default)]
     struct FakeHost {
-        notes: M<Vec<AlertInfo>>,
+        notes: Mutex<Vec<AlertInfo>>,
     }
     impl Host for FakeHost {
         fn notify(&self, alert: AlertInfo) -> bool {
@@ -819,18 +846,18 @@ mod tests {
 
     #[test]
     fn settings_roundtrip_and_validate() {
-        let d = default_settings();
-        assert_eq!(d.interval_minutes, 3);
-        assert!(validate_settings(d.clone()).is_empty());
-        let mut bad = d.clone();
+        let defaults = default_settings();
+        assert_eq!(defaults.interval_minutes, 3);
+        assert!(validate_settings(defaults.clone()).is_empty());
+        let mut bad = defaults.clone();
         bad.interval_minutes = 0;
         bad.meituan_on = false;
         bad.dianping_on = false;
         assert!(validate_settings(bad).len() >= 2);
-        let mut s = d;
-        s.dianping_max_star = 2.3; // 按 0.5 取整
+        let mut settings = defaults;
+        settings.dianping_max_star = 2.3; // 按 0.5 取整
         assert_eq!(
-            apply_settings(&Config::default(), &s)
+            apply_settings(&Config::default(), &settings)
                 .rules
                 .dianping_max_star,
             2.5
@@ -839,9 +866,9 @@ mod tests {
 
     #[test]
     fn launch_parsing() {
-        let l = parse_launch("review-monitor://open?review=dp:3550718756".into()).unwrap();
+        let launch = parse_launch("review-monitor://open?review=dp:3550718756".into()).unwrap();
         assert_eq!(
-            (l.kind.as_str(), l.review_key.as_str()),
+            (launch.kind.as_str(), launch.review_key.as_str()),
             ("review", "dp:3550718756")
         );
         assert_eq!(
@@ -856,45 +883,49 @@ mod tests {
 
     #[test]
     fn engine_drives_host() {
-        let dir = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let host = Arc::new(FakeHost::default());
-        let e = Engine::new(dir.path().display().to_string(), host.clone()).unwrap();
+        let engine = Engine::new(directory.path().display().to_string(), host.clone()).unwrap();
         // 还没登录过：直接进「需要登录」，不发请求、不提醒
-        assert!(!e.has_credentials());
-        e.check_now();
-        e.tick();
-        assert_eq!(e.status().login, 2);
-        assert!(e.take_attention());
+        assert!(!engine.has_credentials());
+        engine.check_now();
+        engine.tick();
+        assert_eq!(engine.status().login, 2);
+        assert!(engine.take_attention());
         assert!(host.notes.lock().unwrap().is_empty());
-        assert!(!e.set_credentials(" ".into(), "UA".into()));
+        assert!(!engine.set_credentials(" ".into(), "UA".into()));
         // 评价页：没登录时直接报错，不发请求
-        let q = ReviewQuery {
+        let query = ReviewQuery {
             is_mt: true,
             page: 1,
             filters: HashMap::new(),
             stars: vec![1],
         };
         assert!(
-            e.fetch_reviews(q)
+            engine
+                .fetch_reviews(query)
                 .unwrap_err()
                 .to_string()
                 .contains("还没登录")
         );
         // 回复：先校验内容和编号，再看登录；都不会真的发出去
         assert!(
-            e.reply_review("dp:1".into(), "  ".into())
+            engine
+                .reply_review("dp:1".into(), "  ".into())
                 .unwrap_err()
                 .to_string()
                 .contains("不能为空")
         );
         assert!(
-            e.reply_review("xx".into(), "谢谢".into())
+            engine
+                .reply_review("xx".into(), "谢谢".into())
                 .unwrap_err()
                 .to_string()
                 .contains("编号")
         );
         assert!(
-            e.reply_review("dp:1".into(), "谢谢".into())
+            engine
+                .reply_review("dp:1".into(), "谢谢".into())
                 .unwrap_err()
                 .to_string()
                 .contains("还没登录")
@@ -902,19 +933,19 @@ mod tests {
         assert_eq!(review_filters(false).len(), 5);
         assert_eq!(review_filters(true)[0].default_value, "未回复");
         // 交来 cookie 后存进库，重开 Engine 还在；退出登录就清掉
-        assert!(e.set_credentials("bsid=1; a=2".into(), "UA".into()));
-        assert!(e.has_credentials());
-        drop(e);
-        let e = Engine::new(dir.path().display().to_string(), host).unwrap();
-        assert!(e.has_credentials());
-        e.logout();
-        assert!(!e.has_credentials());
-        assert!(e.reviews(true, 10).is_empty());
+        assert!(engine.set_credentials("bsid=1; a=2".into(), "UA".into()));
+        assert!(engine.has_credentials());
+        drop(engine);
+        let engine = Engine::new(directory.path().display().to_string(), host).unwrap();
+        assert!(engine.has_credentials());
+        engine.logout();
+        assert!(!engine.has_credentials());
+        assert!(engine.reviews(true, 10).is_empty());
         // 保存非法设置被拒
-        let mut s = e.settings();
-        s.interval_minutes = 999;
-        assert!(!e.save_settings(s).is_empty());
-        assert!(dir.path().join("data.db").exists());
+        let mut settings = engine.settings();
+        settings.interval_minutes = 999;
+        assert!(!engine.save_settings(settings).is_empty());
+        assert!(directory.path().join("data.db").exists());
     }
 
     use std::thread;
@@ -929,30 +960,34 @@ mod tests {
     #[test]
     fn panic_while_locked_rebuilds_from_disk() {
         // 某次调用持锁时 panic 了：内存里的状态可能只改了一半，丢掉它，从磁盘重建
-        let dir = tempfile::tempdir().unwrap();
-        let e = Engine::new(dir.path().display().to_string(), Arc::new(PanicHost)).unwrap();
-        assert!(e.set_credentials("bsid=1".into(), "UA".into()));
-        assert!(e.take_list_dirty());
-        assert!(!e.take_list_dirty(), "取过一次就清掉了（只在内存里）");
-        let e2 = e.clone();
+        let directory = tempfile::tempdir().unwrap();
+        let engine =
+            Engine::new(directory.path().display().to_string(), Arc::new(PanicHost)).unwrap();
+        assert!(engine.set_credentials("bsid=1".into(), "UA".into()));
+        assert!(engine.take_list_dirty());
+        assert!(!engine.take_list_dirty(), "取过一次就清掉了（只在内存里）");
+        let engine_clone = engine.clone();
         assert!(
-            thread::spawn(move || e2.system_alert("t".into(), "b".into()))
+            thread::spawn(move || engine_clone.system_alert("t".into(), "b".into()))
                 .join()
                 .is_err(),
             "通知时 panic"
         );
-        assert!(e.has_credentials(), "存在磁盘上的照样在");
-        assert!(e.take_list_dirty(), "内存状态是重建的：界面会整体刷新一次");
+        assert!(engine.has_credentials(), "存在磁盘上的照样在");
+        assert!(
+            engine.take_list_dirty(),
+            "内存状态是重建的：界面会整体刷新一次"
+        );
     }
 
     #[test]
     fn alert_info_has_launch_uri() {
-        let mut a = Alert::system(AlertKind::NewBadReview, "t", "b");
-        a.review_key = Some("dp:7".into());
-        let i: AlertInfo = (&a).into();
-        assert_eq!(i.launch_uri, "review-monitor://open?review=dp:7");
-        assert_eq!(i.kind, "new_bad_review");
-        let l: AlertInfo = (&Alert::system(AlertKind::LoginLost, "t", "b")).into();
-        assert_eq!(l.launch_uri, "review-monitor://open?page=backend");
+        let mut alert = Alert::system(AlertKind::NewBadReview, "t", "b");
+        alert.review_key = Some("dp:7".into());
+        let info: AlertInfo = (&alert).into();
+        assert_eq!(info.launch_uri, "review-monitor://open?review=dp:7");
+        assert_eq!(info.kind, "new_bad_review");
+        let lost: AlertInfo = (&Alert::system(AlertKind::LoginLost, "t", "b")).into();
+        assert_eq!(lost.launch_uri, "review-monitor://open?page=backend");
     }
 }

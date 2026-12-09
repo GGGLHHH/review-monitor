@@ -4,6 +4,7 @@
 //! 接口响应里的 Set-Cookie 会更新它，和浏览器的行为一致，免得会话因为 cookie 没续上而提前失效。
 //! 存在 data.db 的 state 表里；Windows 上先用 DPAPI 加密（只有当前 Windows 用户能解开），
 //! 安卓的数据目录本身是应用私有的，不另外加密。
+use chrono::DateTime;
 use std::collections::BTreeMap;
 
 /// 经营宝的会话凭据（httpOnly），单独带它就能通过鉴权
@@ -20,11 +21,11 @@ impl Credentials {
     /// 浏览器形式的 Cookie 头：`a=1; b=2`
     #[must_use]
     pub fn from_header(header: &str, user_agent: &str) -> Self {
-        let cookies = header
+        let cookies: BTreeMap<String, String> = header
             .split(';')
-            .filter_map(|p| p.trim().split_once('='))
-            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-            .filter(|(k, _)| !k.is_empty())
+            .filter_map(|pair| pair.trim().split_once('='))
+            .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+            .filter(|(name, _)| !name.is_empty())
             .collect();
         Self {
             cookies,
@@ -44,11 +45,12 @@ impl Credentials {
 
     #[must_use]
     pub fn header(&self) -> String {
-        self.cookies
+        let pairs: Vec<String> = self
+            .cookies
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("; ")
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        pairs.join("; ")
     }
 
     /// 按一条 Set-Cookie 更新；返回是否有变化。过期（Max-Age≤0 或 Expires 已过）的删掉。
@@ -62,17 +64,18 @@ impl Credentials {
             return false;
         }
         let mut expired = false;
-        for a in parts {
-            let (k, v) = a.split_once('=').unwrap_or((a, ""));
-            match k.trim().to_ascii_lowercase().as_str() {
+        for attribute in parts {
+            let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
+            match key.trim().to_ascii_lowercase().as_str() {
                 "max-age" => {
-                    if v.trim().parse::<i64>().is_ok_and(|s| s <= 0) {
-                        expired = true
+                    let max_age: Result<i64, _> = value.trim().parse();
+                    if max_age.is_ok_and(|seconds| seconds <= 0) {
+                        expired = true;
                     }
                 }
                 "expires" => {
-                    if let Ok(t) = chrono::DateTime::parse_from_rfc2822(v.trim())
-                        && t.timestamp_millis() <= now_ms
+                    if let Ok(expires) = DateTime::parse_from_rfc2822(value.trim())
+                        && expires.timestamp_millis() <= now_ms
                     {
                         expired = true;
                     }
@@ -98,23 +101,23 @@ impl Credentials {
 
     /// 解不开（换了 Windows 用户、数据损坏）就当没有凭证，重新登录即可
     #[must_use]
-    pub fn unseal(s: &str) -> Option<Self> {
-        let raw = unhex(s)?;
+    pub fn unseal(sealed: &str) -> Option<Self> {
+        let raw = unhex(sealed)?;
         serde_json::from_slice(&sys::unprotect(&raw)?).ok()
     }
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len())
+    (0..text.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
         .collect()
 }
 
@@ -130,12 +133,12 @@ mod sys {
     fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
         // SAFETY: 只在 CryptProtectData / CryptUnprotectData 成功后调用：out 指向系统分配的 cbData 字节（DPAPI 的输出带头部，不会是空的），
         // 释放之前一直有效；这里先复制出来
-        let v = unsafe { slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+        let bytes = unsafe { slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
         // SAFETY: pbData 是系统用 LocalAlloc 分配的，只在这里释放一次，之后不再用
         unsafe {
             let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
         }
-        v
+        bytes
     }
 
     pub fn protect(data: &[u8]) -> Vec<u8> {
@@ -203,43 +206,46 @@ mod tests {
 
     #[test]
     fn header_roundtrip() {
-        let c = Credentials::from_header(
+        let credentials = Credentials::from_header(
             " com.sankuai.meishi.fe.kdb-bsid=abc=; _lxsdk=1 ;bad; =x",
             "UA/1",
         );
-        assert_eq!(c.cookies.len(), 2);
+        assert_eq!(credentials.cookies.len(), 2);
         assert_eq!(
-            c.cookies["com.sankuai.meishi.fe.kdb-bsid"], "abc=",
+            credentials.cookies["com.sankuai.meishi.fe.kdb-bsid"], "abc=",
             "值里的 = 要保留"
         );
-        assert_eq!(c.header(), "_lxsdk=1; com.sankuai.meishi.fe.kdb-bsid=abc=");
-        assert_eq!(c.user_agent, "UA/1");
-        assert_eq!(c.session(), "abc=");
+        assert_eq!(
+            credentials.header(),
+            "_lxsdk=1; com.sankuai.meishi.fe.kdb-bsid=abc="
+        );
+        assert_eq!(credentials.user_agent, "UA/1");
+        assert_eq!(credentials.session(), "abc=");
         assert_eq!(Credentials::from_header("a=1", "").session(), "");
         assert!(Credentials::from_header("", "").is_empty());
     }
 
     #[test]
     fn set_cookie_updates_and_expires() {
-        let mut c = Credentials::from_header("a=1; b=2", "");
-        assert!(c.apply_set_cookie("a=9; Path=/; Domain=.meituan.com; HttpOnly", 0));
-        assert!(!c.apply_set_cookie("a=9; Path=/", 0), "没变化");
-        assert!(c.apply_set_cookie("c=3; Max-Age=3600", 0));
-        assert!(c.apply_set_cookie("b=; Max-Age=0", 0));
-        assert!(c.apply_set_cookie("c=x; Expires=Thu, 01 Jan 1970 00:00:01 GMT", 5_000));
-        assert_eq!(c.header(), "a=9");
-        assert!(!c.apply_set_cookie("garbage", 0));
+        let mut credentials = Credentials::from_header("a=1; b=2", "");
+        assert!(credentials.apply_set_cookie("a=9; Path=/; Domain=.meituan.com; HttpOnly", 0));
+        assert!(!credentials.apply_set_cookie("a=9; Path=/", 0), "没变化");
+        assert!(credentials.apply_set_cookie("c=3; Max-Age=3600", 0));
+        assert!(credentials.apply_set_cookie("b=; Max-Age=0", 0));
+        assert!(credentials.apply_set_cookie("c=x; Expires=Thu, 01 Jan 1970 00:00:01 GMT", 5_000));
+        assert_eq!(credentials.header(), "a=9");
+        assert!(!credentials.apply_set_cookie("garbage", 0));
     }
 
     #[test]
     fn seal_roundtrip() {
-        let c = Credentials::from_header("bsid=秘密; x=1", "Mozilla/5.0");
-        let s = c.seal();
+        let credentials = Credentials::from_header("bsid=秘密; x=1", "Mozilla/5.0");
+        let sealed = credentials.seal();
         assert!(
-            !s.contains("bsid"),
+            !sealed.contains("bsid"),
             "存库的是密文/十六进制，不是明文 cookie"
         );
-        assert_eq!(Credentials::unseal(&s), Some(c));
+        assert_eq!(Credentials::unseal(&sealed), Some(credentials));
         assert_eq!(Credentials::unseal("zz"), None);
         assert_eq!(Credentials::unseal("abc"), None);
     }

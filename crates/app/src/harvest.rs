@@ -4,8 +4,8 @@
 //! 网页里的那份可能更旧，所以不能一直覆盖，只在「真的登录过」时交：
 //! - 需要登录（或还没有 cookie）：网页里有新的会话就交；刚进到经营宝后台页时，同一个会话也再试一次
 //! - 已登录：网页里的会话中途变了（用户在后台页里重新登录、换账号）才交
-use rm_core::cred::Credentials;
-use rm_core::poller::Login;
+use rm_core::credentials::Credentials;
+use rm_core::login::Login;
 
 /// 这次为什么来看网页里的 cookie
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,29 +25,31 @@ pub struct Harvest {
 }
 
 impl Harvest {
-    /// web：网页里现在的 cookie 和 UA；cur：Poller 手上的；login：Poller 现在的登录状态
+    /// web：网页里现在的 cookie 和 UA；current：Poller 手上的；login：Poller 现在的登录状态
     pub fn should_hand(
         &mut self,
         web: &Credentials,
-        cur: &Credentials,
+        current: &Credentials,
         login: Login,
         trigger: Trigger,
     ) -> bool {
-        let (out, nav) = (login == Login::Out, trigger == Trigger::EnteredBackend);
-        let s = web.session();
-        let prev = self.seen.replace(s.to_string());
-        if s.is_empty() {
+        let logged_out = login == Login::Out;
+        let entered_backend = trigger == Trigger::EnteredBackend;
+        let session = web.session();
+        let previous = self.seen.replace(session.to_string());
+        if session.is_empty() {
             return false;
         }
-        let hand = if out || cur.session().is_empty() {
-            nav || (s != cur.session() && self.handed.as_deref() != Some(s))
-        } else if s == cur.session() {
-            !web.user_agent.is_empty() && web.user_agent != cur.user_agent
+        let hand = if logged_out || current.session().is_empty() {
+            entered_backend
+                || (session != current.session() && self.handed.as_deref() != Some(session))
+        } else if session == current.session() {
+            !web.user_agent.is_empty() && web.user_agent != current.user_agent
         } else {
-            prev.is_some_and(|p| p != s)
+            previous.is_some_and(|previous| previous != session)
         };
         if hand {
-            self.handed = Some(s.to_string());
+            self.handed = Some(session.to_string());
         }
         hand
     }
@@ -56,15 +58,15 @@ impl Harvest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rm_core::cred::SESSION_COOKIE;
+    use rm_core::credentials::SESSION_COOKIE;
 
-    fn cred(session: &str, ua: &str) -> Credentials {
-        let h = if session.is_empty() {
+    fn credentials(session: &str, user_agent: &str) -> Credentials {
+        let header = if session.is_empty() {
             "_lxsdk=1".to_string()
         } else {
             format!("{SESSION_COOKIE}={session}; _lxsdk=1")
         };
-        Credentials::from_header(&h, ua)
+        Credentials::from_header(&header, user_agent)
     }
     fn none() -> Credentials {
         Credentials::default()
@@ -73,15 +75,20 @@ mod tests {
     #[test]
     fn upgrade_takes_existing_login() {
         // 旧版只把登录状态存在网页里：新版第一次启动直接沿用，不用重新登录
-        assert!(Harvest::default().should_hand(&cred("a", ""), &none(), Login::In, Trigger::Timer));
+        assert!(Harvest::default().should_hand(
+            &credentials("a", ""),
+            &none(),
+            Login::In,
+            Trigger::Timer
+        ));
     }
 
     #[test]
     fn no_session_is_never_handed() {
-        let mut h = Harvest::default();
+        let mut harvest = Harvest::default();
         assert!(
-            !h.should_hand(
-                &cred("", "UA"),
+            !harvest.should_hand(
+                &credentials("", "UA"),
                 &none(),
                 Login::Out,
                 Trigger::EnteredBackend
@@ -92,33 +99,33 @@ mod tests {
 
     #[test]
     fn login_after_lost_is_handed_once() {
-        let mut h = Harvest::default();
+        let mut harvest = Harvest::default();
         assert!(
-            !h.should_hand(
-                &cred("old", "UA"),
-                &cred("old", "UA"),
+            !harvest.should_hand(
+                &credentials("old", "UA"),
+                &credentials("old", "UA"),
                 Login::Out,
                 Trigger::Timer
             ),
             "还是失效的那个会话"
         );
-        assert!(h.should_hand(
-            &cred("new", "UA"),
-            &cred("old", "UA"),
+        assert!(harvest.should_hand(
+            &credentials("new", "UA"),
+            &credentials("old", "UA"),
             Login::Out,
             Trigger::Timer
         ));
         // 接口把 Poller 手上的会话删了，也不拿同一个会话反复试
-        assert!(!h.should_hand(
-            &cred("new", "UA"),
-            &cred("", "UA"),
+        assert!(!harvest.should_hand(
+            &credentials("new", "UA"),
+            &credentials("", "UA"),
             Login::Out,
             Trigger::Timer
         ));
         assert!(
-            h.should_hand(
-                &cred("new", "UA"),
-                &cred("", "UA"),
+            harvest.should_hand(
+                &credentials("new", "UA"),
+                &credentials("", "UA"),
                 Login::Out,
                 Trigger::EnteredBackend
             ),
@@ -129,16 +136,16 @@ mod tests {
     #[test]
     fn stale_web_cookie_does_not_replace_working_one() {
         // 程序启动：Poller 的会话被接口续发过，网页里的是旧的
-        let mut h = Harvest::default();
-        assert!(!h.should_hand(
-            &cred("old", "UA"),
-            &cred("renewed", "UA"),
+        let mut harvest = Harvest::default();
+        assert!(!harvest.should_hand(
+            &credentials("old", "UA"),
+            &credentials("renewed", "UA"),
             Login::In,
             Trigger::Timer
         ));
-        assert!(!h.should_hand(
-            &cred("old", "UA"),
-            &cred("renewed", "UA"),
+        assert!(!harvest.should_hand(
+            &credentials("old", "UA"),
+            &credentials("renewed", "UA"),
             Login::In,
             Trigger::EnteredBackend
         ));
@@ -146,34 +153,34 @@ mod tests {
 
     #[test]
     fn switching_account_while_logged_in_is_handed() {
-        let mut h = Harvest::default();
-        assert!(!h.should_hand(
-            &cred("a", "UA"),
-            &cred("a", "UA"),
+        let mut harvest = Harvest::default();
+        assert!(!harvest.should_hand(
+            &credentials("a", "UA"),
+            &credentials("a", "UA"),
             Login::In,
             Trigger::EnteredBackend
         ));
         assert!(
-            !h.should_hand(
-                &cred("", "UA"),
-                &cred("a", "UA"),
+            !harvest.should_hand(
+                &credentials("", "UA"),
+                &credentials("a", "UA"),
                 Login::In,
                 Trigger::EnteredBackend
             ),
             "在网页里退出了"
         );
         assert!(
-            h.should_hand(
-                &cred("b", "UA"),
-                &cred("a", "UA"),
+            harvest.should_hand(
+                &credentials("b", "UA"),
+                &credentials("a", "UA"),
                 Login::In,
                 Trigger::EnteredBackend
             ),
             "又登录了另一个账号"
         );
-        assert!(!h.should_hand(
-            &cred("b", "UA"),
-            &cred("b", "UA"),
+        assert!(!harvest.should_hand(
+            &credentials("b", "UA"),
+            &credentials("b", "UA"),
             Login::In,
             Trigger::EnteredBackend
         ));
@@ -182,17 +189,17 @@ mod tests {
     #[test]
     fn fills_in_real_user_agent() {
         // 启动时还不知道网页的 UA，页面载入后补上；之后一样就不再交
-        let mut h = Harvest::default();
-        assert!(h.should_hand(&cred("a", ""), &none(), Login::In, Trigger::Timer));
-        assert!(h.should_hand(
-            &cred("a", "UA"),
-            &cred("a", ""),
+        let mut harvest = Harvest::default();
+        assert!(harvest.should_hand(&credentials("a", ""), &none(), Login::In, Trigger::Timer));
+        assert!(harvest.should_hand(
+            &credentials("a", "UA"),
+            &credentials("a", ""),
             Login::In,
             Trigger::EnteredBackend
         ));
-        assert!(!h.should_hand(
-            &cred("a", "UA"),
-            &cred("a", "UA"),
+        assert!(!harvest.should_hand(
+            &credentials("a", "UA"),
+            &credentials("a", "UA"),
             Login::In,
             Trigger::EnteredBackend
         ));

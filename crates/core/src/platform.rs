@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+//! 两个评价平台：美团、大众点评。
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,35 +37,13 @@ impl Platform {
         }
     }
 
+    /// [`key_prefix`](Self::key_prefix) 的反向：`"dp"` → 点评，不认识的前缀返回 None
     #[must_use]
-    pub fn from_prefix(s: &str) -> Option<Platform> {
-        match s {
+    pub fn from_prefix(prefix: &str) -> Option<Platform> {
+        match prefix {
             "mt" => Some(Platform::Meituan),
             "dp" => Some(Platform::Dianping),
             _ => None,
         }
-    }
-}
-
-/// 一条评价（已清洗）
-#[derive(Debug, Clone, PartialEq)]
-pub struct Review {
-    /// 去重键：`mt:<feedbackId>` / `dp:<feedbackId>`
-    pub key: String,
-    pub platform: Platform,
-    pub feedback_id: i64,
-    pub add_time: DateTime<Local>,
-    pub star: f32,
-    pub content: String,
-    pub replied: bool,
-    pub source: String,
-    pub poi_name: String,
-    pub user_name: String,
-}
-
-impl Review {
-    #[must_use]
-    pub fn make_key(platform: Platform, feedback_id: i64) -> String {
-        format!("{}:{}", platform.key_prefix(), feedback_id)
     }
 }

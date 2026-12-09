@@ -2,8 +2,9 @@
 //!
 //! 点通知会打开 `review-monitor://` 链接（protocol 激活）：程序退出后从操作中心点也有效。
 //! 链接的注册、转发在 app 里做（`crates/app/src/activation.rs`）。
-use super::{Alert, Notifier};
-use crate::activate;
+use super::alert::Alert;
+use super::notifier::Notifier;
+use crate::activation::Activation;
 use std::sync::OnceLock;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{
@@ -26,8 +27,8 @@ pub fn set_app_id(id: &str) {
 #[must_use]
 pub fn app_id_enabled(id: &str) -> bool {
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))
-        .and_then(|n| n.Setting())
-        .is_ok_and(|s| s == NotificationSetting::Enabled)
+        .and_then(|notifier| notifier.Setting())
+        .is_ok_and(|setting| setting == NotificationSetting::Enabled)
 }
 
 pub struct ToastNotifier {
@@ -45,8 +46,8 @@ impl Default for ToastNotifier {
     }
 }
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -55,13 +56,13 @@ fn esc(s: &str) -> String {
 
 /// 通知内容（ToastGeneric 模板）
 #[must_use]
-pub fn toast_xml(a: &Alert) -> String {
-    let launch = activate::for_alert(a).uri();
+pub fn toast_xml(alert: &Alert) -> String {
+    let launch = Activation::from(alert).uri();
     format!(
         r#"<toast launch="{}" activationType="protocol" duration="long"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
-        esc(&launch),
-        esc(&a.title),
-        esc(&a.body)
+        escape_xml(&launch),
+        escape_xml(&alert.title),
+        escape_xml(&alert.body)
     )
 }
 
@@ -70,10 +71,10 @@ impl Notifier for ToastNotifier {
         "toast"
     }
 
-    fn send(&self, a: &Alert) -> anyhow::Result<()> {
-        let doc = XmlDocument::new()?;
-        doc.LoadXml(&HSTRING::from(toast_xml(a)))?;
-        let toast = ToastNotification::CreateToastNotification(&doc)?;
+    fn send(&self, alert: &Alert) -> anyhow::Result<()> {
+        let document = XmlDocument::new()?;
+        document.LoadXml(&HSTRING::from(toast_xml(alert)))?;
+        let toast = ToastNotification::CreateToastNotification(&document)?;
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&self.app_id))?
             .Show(&toast)?;
         Ok(())
@@ -94,22 +95,22 @@ mod tests {
 
     #[test]
     fn xml_escapes_and_links() {
-        let mut a = Alert::system(
+        let mut alert = Alert::system(
             AlertKind::NewBadReview,
             "点评 2.5★ 新差评",
             "11-10 19:49  菜<咸>了 & \"贵\"",
         );
-        a.review_key = Some("dp:3550718756".into());
-        let x = toast_xml(&a);
+        alert.review_key = Some("dp:3550718756".into());
+        let xml = toast_xml(&alert);
         assert!(
-            x.contains(r#"launch="review-monitor://open?review=dp:3550718756""#),
-            "{x}"
+            xml.contains(r#"launch="review-monitor://open?review=dp:3550718756""#),
+            "{xml}"
         );
-        assert!(x.contains("菜&lt;咸&gt;了 &amp; &quot;贵&quot;"), "{x}");
+        assert!(xml.contains("菜&lt;咸&gt;了 &amp; &quot;贵&quot;"), "{xml}");
         // 能被系统的 XML 解析器读进去
         XmlDocument::new()
             .unwrap()
-            .LoadXml(&HSTRING::from(x))
+            .LoadXml(&HSTRING::from(xml))
             .unwrap();
     }
 }

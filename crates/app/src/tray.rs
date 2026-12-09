@@ -16,15 +16,15 @@ pub struct Tray {
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn load_icon() -> anyhow::Result<Icon> {
-    let img = image::load_from_memory(ICON_PNG)?
+    let image = image::load_from_memory(ICON_PNG)?
         .resize(64, 64, FilterType::Lanczos3)
         .into_rgba8();
-    let (w, h) = img.dimensions();
-    Ok(Icon::from_rgba(img.into_raw(), w, h)?)
+    let (width, height) = image.dimensions();
+    Ok(Icon::from_rgba(image.into_raw(), width, height)?)
 }
 
 impl Tray {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn try_new() -> anyhow::Result<Self> {
         let menu = Menu::new();
         menu.append_items(&[
             &MenuItem::with_id("open", "打开差评监控", true, None),
@@ -41,23 +41,23 @@ impl Tray {
         Ok(Self { icon })
     }
 
-    pub fn set_tooltip(&self, s: &str) {
-        let _ = self.icon.set_tooltip(Some(s));
+    pub fn set_tooltip(&self, text: &str) {
+        let _ = self.icon.set_tooltip(Some(text));
     }
 
     /// 取出所有待处理的托盘事件
     pub fn poll() -> Vec<TrayAction> {
-        let mut v = Vec::new();
-        while let Ok(e) = MenuEvent::receiver().try_recv() {
-            match e.id.as_ref() {
-                "open" => v.push(TrayAction::Open),
-                "check" => v.push(TrayAction::CheckNow),
-                "quit" => v.push(TrayAction::Quit),
+        let mut actions = Vec::new();
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            match event.id.as_ref() {
+                "open" => actions.push(TrayAction::Open),
+                "check" => actions.push(TrayAction::CheckNow),
+                "quit" => actions.push(TrayAction::Quit),
                 _ => {}
             }
         }
-        while let Ok(e) = TrayIconEvent::receiver().try_recv() {
-            match e {
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            match event {
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
@@ -66,10 +66,10 @@ impl Tray {
                 | TrayIconEvent::DoubleClick {
                     button: MouseButton::Left,
                     ..
-                } => v.push(TrayAction::Open),
+                } => actions.push(TrayAction::Open),
                 _ => {}
             }
         }
-        v
+        actions
     }
 }
