@@ -8,9 +8,10 @@ use rm_core::notify::{InvalidWeChatMpSecret, WeChatMpSecret};
 pub const APP_ID: &str = "wx601f87bec70a7486";
 // appsecret 不放明文常量：用 obfstr 在编译期加密，运行时只在 secret() 里临时解出、用完清零
 
-/// 测试号的 appsecret（obfstr 编译期加密，明文不进二进制）
+/// 测试号的 appsecret。编译期从不进库的 secrets/wechat-mp.secret 注入（见 build.rs），
+/// 再用 obfstr 加密，明文既不在源码里、也不在二进制里
 pub fn secret() -> Result<WeChatMpSecret, InvalidWeChatMpSecret> {
-    obfstr::obfstr!("***REMOVED***").parse()
+    obfstr::obfstr!(env!("RM_WECHAT_MP_SECRET")).parse()
 }
 
 /// 配置里的 appID 换成写死的、模板 ID 清空（旧配置文件里可能存着别的测试号和它的模板）
