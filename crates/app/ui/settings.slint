@@ -20,17 +20,19 @@ component Row inherits Rectangle {
 component Field inherits VerticalLayout {
     in property <string> label;
     in property <string> hint;
+    // 多出来的高度不分给里面的文字和输入框，从上往下紧挨着排
+    alignment: start;
     padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 10px; spacing: 6px;
     Text { text: root.label; color: Theme.text; font-size: 14px; }
-    if root.hint != "": Text { text: root.hint; color: Theme.faint; font-size: 12px; wrap: word-wrap; }
     @children
+    if root.hint != "": Text { text: root.hint; color: Theme.faint; font-size: 12px; wrap: word-wrap; }
 }
 
 component Section inherits VerticalLayout {
     in property <string> title;
     spacing: 8px;
     Text { text: root.title; color: Theme.sub; font-size: 12px; font-weight: 700; letter-spacing: 1px; }
-    Card { VerticalLayout { padding-top: 4px; padding-bottom: 4px; @children } }
+    Card { VerticalLayout { alignment: start; padding-top: 4px; padding-bottom: 4px; @children } }
 }
 
 export component SettingsPage inherits Rectangle {
@@ -121,7 +123,7 @@ export component SettingsPage inherits Rectangle {
                       Toggle { checked <=> root.wecom-on; } }
                 Field {
                     label: "机器人地址";
-                    hint: "群设置 → 群机器人 → 复制 Webhook 地址。保存后只显示末 4 位，要改就整段重新粘贴";
+                    hint: "群设置 → 消息推送（群机器人）→ 复制 Webhook 地址。保存后只显示末 4 位，要改就整段重新粘贴";
                     LineEdit { text <=> root.wecom-webhook; placeholder-text: root.wecom-webhook-hint; }
                 }
                 Field {
@@ -131,8 +133,8 @@ export component SettingsPage inherits Rectangle {
                 }
                 Field {
                     label: "消息模板";
+                    hint: "可用占位符：{平台} {星级} {时间} {内容} {门店}";
                     TextEdit { text <=> root.wecom-template; height: 110px; }
-                    Text { text: "可用占位符：{平台} {星级} {时间} {内容} {门店}"; color: Theme.faint; font-size: 12px; }
                 }
                 HorizontalLayout {
                     padding-left: 18px; padding-right: 18px; padding-top: 6px; padding-bottom: 14px; spacing: 12px;
