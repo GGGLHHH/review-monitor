@@ -216,6 +216,11 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
                 Field {
+                    label: "关注二维码";
+                    hint: "要收提醒的人用微信扫这个码关注测试号；关注后点下面「刷新关注者」，再打开他那行的「接收提醒」";
+                    Image { source: @image-url("../assets/follow-qr.png"); width: 150px; height: 150px; image-fit: contain; }
+                }
+                Field {
                     label: "消息模板";
                     HorizontalLayout {
                         alignment: start; spacing: 12px;
