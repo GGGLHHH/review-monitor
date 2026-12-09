@@ -10,12 +10,12 @@ mod webview;
 use chrono::Local;
 use paths::Paths;
 use rm_adapters::SqliteReviewStore;
+use rm_adapters::meituan::MeituanClient;
 use rm_core::activation::Activation;
 use rm_core::config::{Config, LoadedConfig};
 use rm_core::monitoring::{Credentials, Login, Poller, ReviewFilter};
 use rm_core::notify::{Alert, AlertKind, Dispatcher, toast_notifier};
 use rm_core::reviews::fmt_star;
-use rm_core::thread_transport::ThreadTransport;
 use rm_core::{Platform, ReviewKey};
 use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
@@ -319,7 +319,7 @@ fn run() -> anyhow::Result<()> {
         let show = show_window;
         let sync = sync_backend;
         let root = paths.root;
-        let net = ThreadTransport::default();
+        let source = MeituanClient::default();
         let harvest = RefCell::new(harvest::Harvest::default());
         let harvest_at: Cell<Option<Instant>> = Cell::new(None);
         let web_user_agent = RefCell::new(String::new());
@@ -450,10 +450,7 @@ fn run() -> anyhow::Result<()> {
                 }
 
                 let mut poller_ref = poller.borrow_mut();
-                for reply in net.drain() {
-                    poller_ref.on_reply(&reply, now, now_ms());
-                }
-                poller_ref.tick(&net, now, now_ms());
+                poller_ref.pump(&source, now, now_ms());
 
                 if poller_ref.attention {
                     poller_ref.attention = false;

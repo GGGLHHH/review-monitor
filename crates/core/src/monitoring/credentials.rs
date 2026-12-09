@@ -1,14 +1,27 @@
 //! 登录凭证：从登录网页里取出的 cookie（含 httpOnly 的 bsid）和那个网页的 User-Agent。
 //!
 //! 登录完成后宿主把它交给 Poller，之后所有请求都由程序直接带着它发，网页就可以关掉了。
-//! 接口响应里的 Set-Cookie 会更新它，和浏览器的行为一致，免得会话因为 cookie 没续上而提前失效。
+//! 接口续发的 cookie（[`CookieUpdate`]，由评价来源从 Set-Cookie 解析）会更新它，和浏览器的行为一致，
+//! 免得会话因为 cookie 没续上而提前失效。
 //! 存在 data.db 的 state 表里；Windows 上先用 DPAPI 加密（只有当前 Windows 用户能解开），
 //! 安卓的数据目录本身是应用私有的，不另外加密。
-use chrono::DateTime;
 use std::collections::BTreeMap;
 
 /// 经营宝的会话凭据（httpOnly），单独带它就能通过鉴权
 pub const SESSION_COOKIE: &str = "com.sankuai.meishi.fe.kdb-bsid";
+
+/// 接口续发的一条 cookie（来源从响应的 Set-Cookie 解析出来），[`Credentials::apply`] 按它更新
+#[derive(Debug, Clone, PartialEq)]
+pub enum CookieUpdate {
+    Set {
+        name: String,
+        value: String,
+    },
+    /// 已过期（Max-Age≤0 或 Expires 已过），删掉
+    Remove {
+        name: String,
+    },
+}
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Credentials {
@@ -53,43 +66,14 @@ impl Credentials {
         pairs.join("; ")
     }
 
-    /// 按一条 Set-Cookie 更新；返回是否有变化。过期（Max-Age≤0 或 Expires 已过）的删掉。
-    pub fn apply_set_cookie(&mut self, line: &str, now_ms: i64) -> bool {
-        let mut parts = line.split(';');
-        let Some((name, value)) = parts.next().and_then(|p| p.split_once('=')) else {
-            return false;
-        };
-        let (name, value) = (name.trim(), value.trim());
-        if name.is_empty() {
-            return false;
-        }
-        let mut expired = false;
-        for attribute in parts {
-            let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
-            match key.trim().to_ascii_lowercase().as_str() {
-                "max-age" => {
-                    let max_age: Result<i64, _> = value.trim().parse();
-                    if max_age.is_ok_and(|seconds| seconds <= 0) {
-                        expired = true;
-                    }
-                }
-                "expires" => {
-                    if let Ok(expires) = DateTime::parse_from_rfc2822(value.trim())
-                        && expires.timestamp_millis() <= now_ms
-                    {
-                        expired = true;
-                    }
-                }
-                _ => {}
+    /// 按来源续发的一条 cookie 更新；返回是否有变化
+    pub fn apply(&mut self, update: &CookieUpdate) -> bool {
+        match update {
+            CookieUpdate::Set { name, value } => {
+                self.cookies.insert(name.clone(), value.clone()).as_ref() != Some(value)
             }
+            CookieUpdate::Remove { name } => self.cookies.remove(name).is_some(),
         }
-        if expired {
-            return self.cookies.remove(name).is_some();
-        }
-        self.cookies
-            .insert(name.to_string(), value.to_string())
-            .as_deref()
-            != Some(value)
     }
 
     #[must_use]
@@ -226,15 +210,20 @@ mod tests {
     }
 
     #[test]
-    fn set_cookie_updates_and_expires() {
+    fn apply_cookie_updates() {
+        let set = |name: &str, value: &str| CookieUpdate::Set {
+            name: name.into(),
+            value: value.into(),
+        };
+        let remove = |name: &str| CookieUpdate::Remove { name: name.into() };
         let mut credentials = Credentials::from_header("a=1; b=2", "");
-        assert!(credentials.apply_set_cookie("a=9; Path=/; Domain=.meituan.com; HttpOnly", 0));
-        assert!(!credentials.apply_set_cookie("a=9; Path=/", 0), "没变化");
-        assert!(credentials.apply_set_cookie("c=3; Max-Age=3600", 0));
-        assert!(credentials.apply_set_cookie("b=; Max-Age=0", 0));
-        assert!(credentials.apply_set_cookie("c=x; Expires=Thu, 01 Jan 1970 00:00:01 GMT", 5_000));
+        assert!(credentials.apply(&set("a", "9")));
+        assert!(!credentials.apply(&set("a", "9")), "没变化");
+        assert!(credentials.apply(&set("c", "3")));
+        assert!(credentials.apply(&remove("b")));
+        assert!(credentials.apply(&remove("c")));
         assert_eq!(credentials.header(), "a=9");
-        assert!(!credentials.apply_set_cookie("garbage", 0));
+        assert!(!credentials.apply(&remove("zzz")));
     }
 
     #[test]

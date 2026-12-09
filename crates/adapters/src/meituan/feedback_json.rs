@@ -1,41 +1,33 @@
 //! 评价页的一页评价：解析列表接口的响应，取出展示要用的全部字段。
-use crate::feedback::{Feedback, ReplyItem};
-use crate::parse_error::ParseError;
-use crate::reviews::{Platform, ReviewKey};
-use crate::text::clean_text;
+use super::parse_error::ParseError;
+use super::text::clean_text;
 use chrono::{DateTime, Datelike, Local, TimeZone};
+use rm_core::browsing::{Feedback, FeedbackPage, ReplyItem};
+use rm_core::reviews::{Platform, ReviewKey};
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct FeedbackPage {
-    pub total: u32,
-    pub items: Vec<Feedback>,
-}
-
-impl FeedbackPage {
-    /// 从列表接口的响应正文解析出一页。now 用来决定时间要不要带年份
-    pub fn from_json(
-        platform: Platform,
-        body: &str,
-        now: DateTime<Local>,
-    ) -> Result<Self, ParseError> {
-        let value: Value = serde_json::from_str(body).map_err(|_| ParseError::Json)?;
-        let inner = value
-            .get("data")
-            .and_then(|data| data.get("data"))
-            .ok_or(ParseError::Shape("data.data"))?;
-        let total = inner.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let list = match inner.get("feedbacks") {
-            Some(Value::Array(items)) => items.as_slice(),
-            Some(Value::Null) | None => &[][..],
-            _ => return Err(ParseError::Shape("data.data.feedbacks")),
-        };
-        let mut items = Vec::with_capacity(list.len());
-        for feedback in list {
-            items.push(feedback_from_json(platform, feedback, now)?);
-        }
-        Ok(Self { total, items })
+/// 从列表接口的响应正文解析出一页。now 用来决定时间要不要带年份
+pub(crate) fn parse_feedback_page(
+    platform: Platform,
+    body: &str,
+    now: DateTime<Local>,
+) -> Result<FeedbackPage, ParseError> {
+    let value: Value = serde_json::from_str(body).map_err(|_| ParseError::Json)?;
+    let inner = value
+        .get("data")
+        .and_then(|data| data.get("data"))
+        .ok_or(ParseError::Shape("data.data"))?;
+    let total = inner.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let list = match inner.get("feedbacks") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(Value::Null) | None => &[][..],
+        _ => return Err(ParseError::Shape("data.data.feedbacks")),
+    };
+    let mut items = Vec::with_capacity(list.len());
+    for feedback in list {
+        items.push(feedback_from_json(platform, feedback, now)?);
     }
+    Ok(FeedbackPage { total, items })
 }
 
 fn feedback_from_json(
@@ -275,7 +267,7 @@ mod tests {
             {"feedbackId": 2, "addTime": 1_600_000_000_000i64, "score": 1, "anonymous": true, "userName": "x", "content": "", "replyCount": 0,
              "merchantReplyList": [], "subScoreList": null}
         ]}}}).to_string();
-        let page = FeedbackPage::from_json(Platform::Dianping, &body, now).unwrap();
+        let page = parse_feedback_page(Platform::Dianping, &body, now).unwrap();
         assert_eq!(page.total, 41);
         let first = &page.items[0];
         assert_eq!(
@@ -321,7 +313,7 @@ mod tests {
         assert!(second.time.starts_with("2020-"), "往年的带年份");
     }
 
-    /// 拿真实接口返回核对解析：`RM_BROWSE_SAMPLES=mt:a.json;dp:b.json cargo test -p rm-core real_samples -- --ignored --nocapture`
+    /// 拿真实接口返回核对解析：`RM_BROWSE_SAMPLES=mt:a.json;dp:b.json cargo test -p rm-adapters real_samples -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_samples() {
@@ -334,7 +326,7 @@ mod tests {
                 Platform::Dianping
             };
             let body = fs::read_to_string(path).unwrap();
-            let page = FeedbackPage::from_json(platform, &body, Local::now()).unwrap();
+            let page = parse_feedback_page(platform, &body, Local::now()).unwrap();
             println!("{path}: total {} 本页 {}", page.total, page.items.len());
             let first_three = page.items.iter().take(3);
             for feedback in first_three {

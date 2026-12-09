@@ -1,23 +1,19 @@
 //! rm-core 的 UniFFI 门面：给安卓（Kotlin）用。
 //!
-//! 接口请求由 Rust 直接发（rm-core 的 http 模块，和电脑版同一套），不经过 WebView。
+//! 接口请求由 Rust 直接发（rm-adapters 的经营宝适配器，和电脑版同一套），不经过 WebView。
 //! Kotlin 只做两件事：提供一个能发系统通知的 [`Host`]；需要登录时开 WebView 让用户登录，
 //! 登录完把 cookie 交给 [`Engine::set_credentials`]，然后就可以把 WebView 销毁。
 //! 主线程上定时调 `tick()` 驱动轮询。业务逻辑全部在 rm-core 里。
 use chrono::Local;
 use rm_adapters::SqliteReviewStore;
+use rm_adapters::meituan::{self, MeituanClient};
 use rm_core::activation::Activation;
-use rm_core::call::Call;
-use rm_core::client::Client;
+use rm_core::browsing::{self, Feedback, FeedbackQuery, MerchantConsole, ReplyContent, ReplyError};
 use rm_core::config::{Config, LoadedConfig};
-use rm_core::feedback::Feedback;
-use rm_core::feedback_page::FeedbackPage;
-use rm_core::http_reply::{HttpFailure, HttpReply};
-use rm_core::monitoring::{Login, Poller};
+use rm_core::monitoring::{CookieUpdate, Login, Poller, SourceError};
 use rm_core::notify::{Alert, AlertKind, Dispatcher, Notifier};
-use rm_core::reviews::{self, fmt_star};
-use rm_core::thread_transport::ThreadTransport;
-use rm_core::{Platform, ReviewKey, filter_group, reply, site};
+use rm_core::reviews::fmt_star;
+use rm_core::{Platform, ReviewKey};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -144,14 +140,14 @@ impl From<Platform> for ReviewPlatform {
 #[uniffi::export]
 #[must_use]
 pub fn review_star_options(platform: ReviewPlatform, band: String) -> Vec<u8> {
-    reviews::stars_in_band(platform.into(), &band)
+    browsing::stars_in_band(platform.into(), &band)
 }
 
 /// 该平台网页版上的筛选项（顺序同网页）
 #[uniffi::export]
 #[must_use]
 pub fn review_filters(platform: ReviewPlatform) -> Vec<FilterGroupInfo> {
-    filter_group::filter_groups(platform.into())
+    browsing::filter_groups(platform.into())
         .into_iter()
         .map(|group| FilterGroupInfo {
             key: group.key.into(),
@@ -352,7 +348,7 @@ fn launch_of(activation: &Activation) -> Launch {
 #[uniffi::export]
 #[must_use]
 pub fn start_url() -> String {
-    site::START_URL.into()
+    meituan::START_URL.into()
 }
 
 /// 不改配置，只校验；返回中文错误，合法返回空列表
@@ -396,7 +392,7 @@ impl From<anyhow::Error> for EngineError {
 
 struct Inner {
     poller: Poller,
-    net: ThreadTransport,
+    source: MeituanClient,
     host: Arc<dyn Host>,
     config_path: PathBuf,
     config_warning: Option<String>,
@@ -418,7 +414,7 @@ impl Inner {
         let poller = Poller::new(config, store, dispatcher, mono_now());
         Ok(Self {
             poller,
-            net: ThreadTransport::default(),
+            source: MeituanClient::default(),
             host,
             config_path,
             config_warning,
@@ -432,8 +428,8 @@ pub struct Engine {
     /// 锁中毒后从这里重建 Inner
     data_directory: PathBuf,
     host: Arc<dyn Host>,
-    /// 评价页的查询用：在调用方的线程里同步发，不经过轮询，也不占着 inner 的锁
-    client: Client,
+    /// 评价页的查询和回复用：在调用方的线程里同步发，不经过轮询，也不占着 inner 的锁
+    console: MeituanClient,
 }
 
 const BROWSE_PAGE_SIZE: u32 = 20;
@@ -542,35 +538,23 @@ impl Engine {
         guard
     }
 
-    /// 评价页自己发的请求：拿一份当前 cookie，在调用方线程里同步发（不占着锁），
-    /// 回来后把续发的 cookie 记下；没登录、登录失效、网络错误都在这里变成中文错误。
-    fn direct(
-        &self,
-        request_id: &str,
-        make: impl FnOnce(&Inner) -> Result<Call, EngineError>,
-    ) -> Result<HttpReply, EngineError> {
-        let request = {
-            let inner = self.lock();
-            if !inner.poller.has_credentials() {
-                return Err(fail("还没登录"));
-            }
-            make(&inner)?.to_http(inner.poller.credentials(), now_ms())
-        };
-        let reply = self.client.call(request_id, &request);
-        {
-            // 请求编号对不上轮询的，on_reply 只会记 cookie，不影响轮询
-            let mut inner = self.lock();
-            inner.poller.on_reply(&reply, mono_now(), now_ms());
-            if reply.error.is_none() && reply.is_login_lost() {
-                inner.poller.check_now(mono_now());
-                return Err(fail("登录已失效，正在重新检查登录"));
-            }
+    /// 评价页的请求回来以后：续发的 cookie 记下；是登录失效就让监控马上复查登录
+    fn settle_console_reply(&self, cookie_updates: &[CookieUpdate], error: Option<&SourceError>) {
+        let mut inner = self.lock();
+        inner.poller.apply_cookie_updates(cookie_updates);
+        if error == Some(&SourceError::LoginLost) {
+            inner.poller.check_now(mono_now());
         }
-        match reply.error {
-            Some(HttpFailure::Timeout) => Err(fail("经营宝没有响应（超时），稍后再试")),
-            Some(HttpFailure::Network) => Err(fail("连不上经营宝，检查一下网络")),
-            None => Ok(reply),
-        }
+    }
+}
+
+/// 评价页请求失败的中文原因
+fn source_failure(error: &SourceError) -> EngineError {
+    match error {
+        SourceError::LoginLost => fail("登录已失效，正在重新检查登录"),
+        SourceError::Timeout => fail("经营宝没有响应（超时），稍后再试"),
+        SourceError::Network => fail("连不上经营宝，检查一下网络"),
+        SourceError::Unexpected { detail, .. } => fail(detail),
     }
 }
 
@@ -588,7 +572,7 @@ impl Engine {
             inner: Mutex::new(inner),
             data_directory: directory,
             host,
-            client: Client::default(),
+            console: MeituanClient::default(),
         }))
     }
 
@@ -596,49 +580,38 @@ impl Engine {
     /// 没登录、登录失效、网络错误都以中文错误返回；登录失效时顺便让监控马上复查登录。
     pub fn fetch_reviews(&self, query: ReviewQuery) -> Result<FeedbackPageInfo, EngineError> {
         let platform: Platform = query.platform.into();
-        let page = query.page.max(1);
-        let mut stars = query.stars.clone();
-        stars.sort_unstable();
-        stars.dedup();
-        stars.retain(|star| (1..=5).contains(star));
-        let reply = self.direct("browse", |inner| {
-            let Some(store_id) = inner.poller.cached_store_ids().into_iter().next() else {
-                return Err(fail("还没取到门店，等第一次检查完成再试"));
-            };
-            let mut picked: BTreeMap<String, String> = query.filters.into_iter().collect();
-            let band = picked
-                .get("starType")
-                .cloned()
-                .unwrap_or_else(|| "全部".into());
-            picked.insert(
-                "starType".into(),
-                reviews::star_band_for(platform, &band, &stars),
-            );
-            let body = filter_group::list_body(
-                platform,
-                store_id.as_str(),
-                page,
-                BROWSE_PAGE_SIZE,
-                &picked,
-                Local::now(),
-            );
-            Ok(Call::List { platform, body })
-        })?;
-        if reply.status != Some(200) {
-            return Err(fail(&format!(
-                "经营宝返回错误（HTTP {}）",
-                reply.status.unwrap_or(0)
-            )));
+        let picked: BTreeMap<String, String> = query.filters.into_iter().collect();
+        let feedback_query = FeedbackQuery::from_selection(
+            platform,
+            query.page,
+            BROWSE_PAGE_SIZE,
+            &picked,
+            &query.stars,
+            Local::now(),
+        );
+        // 锁内只取一份凭据和门店，接口请求在锁外发（最长 15 秒），不挡着轮询
+        let inner = self.lock();
+        if !inner.poller.has_credentials() {
+            return Err(fail("还没登录"));
         }
-        let feedback_page = FeedbackPage::from_json(platform, &reply.body, Local::now())
-            .map_err(|e| fail(&e.to_string()))?;
+        let Some(store) = inner.poller.cached_store_ids().first().cloned() else {
+            return Err(fail("还没取到门店，等第一次检查完成再试"));
+        };
+        let credentials = inner.poller.credentials().clone();
+        drop(inner);
+        let reply = self
+            .console
+            .query_feedback(&feedback_query, &store, &credentials);
+        self.settle_console_reply(&reply.cookie_updates, reply.outcome.as_ref().err());
+        let feedback_page = reply.outcome.map_err(|e| source_failure(&e))?;
         let scanned = feedback_page.items.len() as u32;
-        let items = feedback_page.items.into_iter().filter(|feedback| {
-            stars.is_empty() || stars.contains(&reviews::star_bucket(feedback.star))
-        });
+        let items = feedback_page
+            .items
+            .into_iter()
+            .filter(|feedback| feedback_query.keeps(feedback));
         Ok(FeedbackPageInfo {
             total: feedback_page.total,
-            page,
+            page: feedback_query.page,
             page_size: BROWSE_PAGE_SIZE,
             scanned,
             items: items.map(Into::into).collect(),
@@ -649,23 +622,36 @@ impl Engine {
     /// 只能由用户在评价页亲手点「发送」触发。会阻塞到接口返回，要在后台线程里调。成功返回空，失败返回中文原因。
     pub fn reply_review(&self, key: String, content: String) -> Result<(), EngineError> {
         let review_key: ReviewKey = key.parse().map_err(|_| fail("评价编号不对"))?;
-        let body = reply::reply_body(review_key, &content).map_err(|e| fail(&e))?;
-        let outcome = self.direct("reply", |_| Ok(Call::Reply { body }))?;
-        reply::reply_outcome(outcome.status, &outcome.body).map_err(|e| fail(&e))?;
-        tracing::info!("已回复评价 {key}（{} 字）", content.trim().chars().count());
+        let content: ReplyContent = content.parse().map_err(|e| fail(&format!("{e}")))?;
+        let credentials = {
+            let inner = self.lock();
+            if !inner.poller.has_credentials() {
+                return Err(fail("还没登录"));
+            }
+            inner.poller.credentials().clone()
+        };
+        let reply = self.console.reply(review_key, &content, &credentials);
+        let source_error = match &reply.outcome {
+            Err(ReplyError::Source(error)) => Some(error),
+            Ok(()) | Err(ReplyError::Rejected { .. }) => None,
+        };
+        self.settle_console_reply(&reply.cookie_updates, source_error);
+        reply.outcome.map_err(|e| match e {
+            ReplyError::Source(error) => source_failure(&error),
+            ReplyError::Rejected { message } => fail(&message),
+        })?;
+        tracing::info!(
+            "已回复评价 {key}（{} 字）",
+            content.as_str().chars().count()
+        );
         Ok(())
     }
 
     /// 主线程上每 0.5–1 秒调一次：收已经回来的接口结果，到点了就发下一个请求（请求在后台线程里跑，不阻塞）
     pub fn tick(&self) {
         let mut inner = self.lock();
-        let Inner { poller, net, .. } = &mut *inner;
-        let now = mono_now();
-        let wall_clock_ms = now_ms();
-        for reply in net.drain() {
-            poller.on_reply(&reply, now, wall_clock_ms);
-        }
-        poller.tick(net, now, wall_clock_ms);
+        let Inner { poller, source, .. } = &mut *inner;
+        poller.pump(source, mono_now(), now_ms());
     }
 
     /// 登录网页里取到的 cookie（`CookieManager.getCookie` 的原样输出，含 httpOnly）和网页的 UA。

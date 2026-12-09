@@ -10,5 +10,5 @@ pub use platform::Platform;
 pub use review::Review;
 pub use review_key::{InvalidReviewKey, ReviewKey};
 pub use rules::Rules;
-pub use stars::{fmt_star, star_band_for, star_bucket, stars_in_band};
+pub use stars::{fmt_star, star_bucket};
 pub use time_range::TimeRange;

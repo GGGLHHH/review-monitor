@@ -1,4 +1,4 @@
-//! 接口请求的结果，由 [`Transport`](crate::transport::Transport) 交回 Poller。
+//! [`HttpClient`](super::http_client::HttpClient) 发一个请求的结果。
 use serde_json::Value;
 
 /// 请求没拿到 HTTP 响应的原因
@@ -8,30 +8,18 @@ pub enum HttpFailure {
     Network,
 }
 
-impl HttpFailure {
-    /// 日志和失败计数里用的名字
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HttpFailure::Timeout => "timeout",
-            HttpFailure::Network => "network",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HttpReply {
-    pub request_id: String,
     pub status: Option<u16>,
     pub body: String,
-    /// 响应里的 Set-Cookie（原样），Poller 用它更新保存的登录 cookie
+    /// 响应里的 Set-Cookie（原样），解析成 [`CookieUpdate`](rm_core::monitoring::CookieUpdate) 交回 Poller
     pub set_cookie: Vec<String>,
     /// 有它时 status、body 无意义
     pub error: Option<HttpFailure>,
 }
 
 impl HttpReply {
-    /// 列表接口说「没登录」：401，或正文里 status/code 是 303、401
+    /// 接口说「没登录」：401，或正文里 status/code 是 303、401
     #[must_use]
     pub fn is_login_lost(&self) -> bool {
         if self.status == Some(401) {

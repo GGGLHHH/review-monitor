@@ -1,4 +1,4 @@
-//! 拼好、待发的 HTTP 请求：Poller 生成，[`Transport`](crate::transport::Transport) 发出。
+//! 拼好、待发的 HTTP 请求：[`Call::to_http`](super::call::Call::to_http) 生成，[`HttpClient`](super::http_client::HttpClient) 发出。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
@@ -31,6 +31,7 @@ pub struct HttpRequest {
     pub body: Option<String>,
 }
 
+#[cfg(test)]
 impl HttpRequest {
     /// 某个请求头的值，没有返回 None
     #[must_use]

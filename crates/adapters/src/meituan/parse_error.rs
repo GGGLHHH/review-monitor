@@ -1,5 +1,5 @@
-//! 解析评价列表接口响应时的错误（轮询的 [`ListPage`](crate::list_page::ListPage) 和评价页的
-//! [`FeedbackPage`](crate::feedback_page::FeedbackPage) 共用）。
+//! 解析经营宝评价列表响应时的错误（轮询的 [`parse_review_page`](super::list_json::parse_review_page)
+//! 和评价页的 [`parse_feedback_page`](super::feedback_json::parse_feedback_page) 共用）。
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum ParseError {

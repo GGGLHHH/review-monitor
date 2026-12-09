@@ -1,18 +1,18 @@
-//! 同步 HTTP 客户端：直连经营宝接口。电脑版和安卓版共用这一份（安卓经 rm-ffi 调用）。
-use crate::http_reply::{HttpFailure, HttpReply};
-use crate::http_request::{HttpMethod, HttpRequest};
+//! 同步 HTTP 客户端：直连经营宝接口。电脑版和安卓版共用这一份。
+use super::http_reply::{HttpFailure, HttpReply};
+use super::http_request::{HttpMethod, HttpRequest};
 use std::time::Duration;
 use ureq::Agent;
 use ureq::config::Config;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 同步客户端：调用方自己保证在后台线程里用（安卓评价页在 IO 线程里调，电脑版经 `ThreadTransport`）。
+/// 同步客户端：调用方自己保证在后台线程里用（安卓评价页在 IO 线程里调，轮询经 [`MeituanClient`](super::MeituanClient) 每个请求开一个线程）。
 /// 统一设置：15 秒总超时，4xx/5xx 不当错误
 #[derive(Clone)]
-pub struct Client(Agent);
+pub struct HttpClient(Agent);
 
-impl Default for Client {
+impl Default for HttpClient {
     fn default() -> Self {
         let agent = Config::builder()
             .timeout_global(Some(TIMEOUT))
@@ -23,10 +23,10 @@ impl Default for Client {
     }
 }
 
-impl Client {
+impl HttpClient {
     /// 同步发一个请求（阻塞）。4xx/5xx 不算错误，原样带回状态码和正文。
     #[must_use]
-    pub fn call(&self, request_id: &str, request: &HttpRequest) -> HttpReply {
+    pub fn call(&self, request: &HttpRequest) -> HttpReply {
         let outcome = match request.method {
             HttpMethod::Get => {
                 let mut builder = self.0.get(&request.url);
@@ -60,7 +60,6 @@ impl Client {
                     body.len()
                 );
                 HttpReply {
-                    request_id: request_id.into(),
                     status: Some(status),
                     body,
                     set_cookie,
@@ -75,7 +74,6 @@ impl Client {
                     HttpFailure::Network
                 };
                 HttpReply {
-                    request_id: request_id.into(),
                     error: Some(failure),
                     ..HttpReply::default()
                 }

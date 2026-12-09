@@ -1,37 +1,29 @@
 //! 轮询用的评价列表：解析 queryMTFeedbackPCNew / queryDPFeedbackPCNew 的响应。字段说明见 docs/接口调研.md。
-use crate::parse_error::ParseError;
-use crate::reviews::{Platform, Review, ReviewKey};
-use crate::text::clean_text;
+use super::parse_error::ParseError;
+use super::text::clean_text;
 use chrono::{Local, TimeZone};
+use rm_core::monitoring::ReviewPage;
+use rm_core::reviews::{Platform, Review, ReviewKey};
 use serde_json::Value;
 
-/// 列表接口的一页
-#[derive(Debug, Clone, PartialEq)]
-pub struct ListPage {
-    pub total: u32,
-    pub reviews: Vec<Review>,
-}
-
-impl ListPage {
-    /// 从列表接口的响应正文解析出一页
-    pub fn from_json(platform: Platform, body: &str) -> Result<Self, ParseError> {
-        let value: Value = serde_json::from_str(body).map_err(|_| ParseError::Json)?;
-        let inner = value
-            .get("data")
-            .and_then(|data| data.get("data"))
-            .ok_or(ParseError::Shape("data.data"))?;
-        let total = inner.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let list = match inner.get("feedbacks") {
-            Some(Value::Array(items)) => items.as_slice(),
-            Some(Value::Null) | None if total == 0 => &[][..],
-            _ => return Err(ParseError::Shape("data.data.feedbacks")),
-        };
-        let mut reviews = Vec::with_capacity(list.len());
-        for feedback in list {
-            reviews.push(review_from_json(platform, feedback)?);
-        }
-        Ok(Self { total, reviews })
+/// 从列表接口的响应正文解析出一页
+pub(crate) fn parse_review_page(platform: Platform, body: &str) -> Result<ReviewPage, ParseError> {
+    let value: Value = serde_json::from_str(body).map_err(|_| ParseError::Json)?;
+    let inner = value
+        .get("data")
+        .and_then(|data| data.get("data"))
+        .ok_or(ParseError::Shape("data.data"))?;
+    let total = inner.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let list = match inner.get("feedbacks") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(Value::Null) | None if total == 0 => &[][..],
+        _ => return Err(ParseError::Shape("data.data.feedbacks")),
+    };
+    let mut reviews = Vec::with_capacity(list.len());
+    for feedback in list {
+        reviews.push(review_from_json(platform, feedback)?);
     }
+    Ok(ReviewPage { total, reviews })
 }
 
 fn review_from_json(platform: Platform, feedback: &Value) -> Result<Review, ParseError> {
@@ -92,12 +84,12 @@ fn review_from_json(platform: Platform, feedback: &Value) -> Result<Review, Pars
 #[cfg(test)]
 mod tests {
     use super::*;
-    const MT: &str = include_str!("../tests/fixtures/mt_list.json");
-    const DP: &str = include_str!("../tests/fixtures/dp_list.json");
+    const MT: &str = include_str!("../../tests/fixtures/mt_list.json");
+    const DP: &str = include_str!("../../tests/fixtures/dp_list.json");
 
     #[test]
     fn parse_mt_fixture() {
-        let page = ListPage::from_json(Platform::Meituan, MT).unwrap();
+        let page = parse_review_page(Platform::Meituan, MT).unwrap();
         assert_eq!(page.total, 7);
         let first = &page.reviews[0];
         assert_eq!(first.key, "mt:10566010284");
@@ -110,7 +102,7 @@ mod tests {
 
     #[test]
     fn parse_dp_fixture() {
-        let page = ListPage::from_json(Platform::Dianping, DP).unwrap();
+        let page = parse_review_page(Platform::Dianping, DP).unwrap();
         assert_eq!(page.total, 24);
         let first = &page.reviews[0];
         assert_eq!(first.key, "dp:3550718756");
@@ -124,18 +116,18 @@ mod tests {
     #[test]
     fn parse_rejects_non_json_and_bad_shape() {
         assert_eq!(
-            ListPage::from_json(Platform::Meituan, "<html>").unwrap_err(),
+            parse_review_page(Platform::Meituan, "<html>").unwrap_err(),
             ParseError::Json
         );
         assert_eq!(
-            ListPage::from_json(Platform::Meituan, r#"{"code":401}"#).unwrap_err(),
+            parse_review_page(Platform::Meituan, r#"{"code":401}"#).unwrap_err(),
             ParseError::Shape("data.data")
         );
     }
 
     #[test]
     fn parse_empty_list() {
-        let page = ListPage::from_json(
+        let page = parse_review_page(
             Platform::Dianping,
             r#"{"data":{"data":{"total":0,"feedbacks":null}}}"#,
         )

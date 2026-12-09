@@ -1,8 +1,8 @@
 //! 后台页面：wry(WebView2) 作为子窗口嵌在 Slint 主窗口的内容区，注入 web/reveal.js。
-//! 只负责登录界面与定位评价。评价数据由 rm-core 直接请求接口，不经过网页；
+//! 只负责登录界面与定位评价。评价数据由经营宝适配器（rm-adapters）直接请求接口，不经过网页；
 //! 登录后从这里取 cookie（含 httpOnly 的会话凭据）交给 Poller，时机见 [`crate::harvest`]。
+use rm_adapters::meituan::BASE;
 use rm_core::ReviewKey;
-use rm_core::site::BASE;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 #[cfg(debug_assertions)]
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::rc::Rc;
 use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, dpi};
 
-pub use rm_core::site::START_URL;
+pub use rm_adapters::meituan::START_URL;
 const REVEAL_JS: &str = include_str!("../../../web/reveal.js");
 
 /// 与 ui/app.slint 里 Layout.sidebar-w / topbar-h 一致（逻辑像素）
