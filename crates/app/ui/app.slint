@@ -100,6 +100,16 @@ export component AppWindow inherits Window {
     in property <string> wecom-test-message <=> settings.wecom-test-message;
     in property <bool> wecom-test-ok <=> settings.wecom-test-ok;
     in property <bool> wecom-testing <=> settings.wecom-testing;
+    in-out property <bool> s-wechat-mp-on <=> settings.wechat-mp-on;
+    in-out property <string> s-wechat-mp-app-id <=> settings.wechat-mp-app-id;
+    in-out property <string> s-wechat-mp-secret <=> settings.wechat-mp-secret;
+    in property <string> s-wechat-mp-secret-hint <=> settings.wechat-mp-secret-hint;
+    in-out property <string> s-wechat-mp-template-id <=> settings.wechat-mp-template-id;
+    in-out property <string> s-wechat-mp-open-ids <=> settings.wechat-mp-open-ids;
+    in property <string> wechat-mp-template-text <=> settings.wechat-mp-template-text;
+    in property <string> wechat-mp-test-message <=> settings.wechat-mp-test-message;
+    in property <bool> wechat-mp-test-ok <=> settings.wechat-mp-test-ok;
+    in property <bool> wechat-mp-testing <=> settings.wechat-mp-testing;
     in property <string> settings-msg <=> settings.message;
     in property <bool> settings-ok <=> settings.message-ok;
 
@@ -113,6 +123,7 @@ export component AppWindow inherits Window {
     callback save-settings();
     callback reset-settings();
     callback test-wecom();
+    callback test-wechat-mp();
     callback reload-backend();
 
     HorizontalLayout {
@@ -214,6 +225,7 @@ export component AppWindow inherits Window {
                     save => { root.save-settings(); }
                     reset => { root.reset-settings(); }
                     wecom-test => { root.test-wecom(); }
+                    wechat-mp-test => { root.test-wechat-mp(); }
                 }
             }
         }

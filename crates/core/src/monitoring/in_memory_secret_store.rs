@@ -1,7 +1,7 @@
 //! 密钥保管的内存实现。
 use super::credentials::Credentials;
 use super::secret_store::{SecretError, SecretStore};
-use crate::notify::WebhookUrl;
+use crate::notify::{WeChatMpSecret, WebhookUrl};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// 内存里的密钥保管：不落盘，测试也用它。
@@ -17,6 +17,7 @@ struct Secrets {
     /// 不存空的：清掉就是 None
     credentials: Option<Credentials>,
     wecom_webhook: Option<WebhookUrl>,
+    wechat_mp_secret: Option<WeChatMpSecret>,
 }
 
 impl InMemorySecretStore {
@@ -45,12 +46,21 @@ impl SecretStore for InMemorySecretStore {
         self.data()?.wecom_webhook = Some(webhook.clone());
         Ok(())
     }
+
+    fn load_wechat_mp_secret(&self) -> Result<Option<WeChatMpSecret>, SecretError> {
+        Ok(self.data()?.wechat_mp_secret.clone())
+    }
+
+    fn save_wechat_mp_secret(&mut self, secret: &WeChatMpSecret) -> Result<(), SecretError> {
+        self.data()?.wechat_mp_secret = Some(secret.clone());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notify::WEBHOOK_PREFIX;
+    use crate::notify::{WEBHOOK_PREFIX, WeChatMpSecret};
 
     #[test]
     fn roundtrip_and_clear() {
@@ -79,5 +89,17 @@ mod tests {
         let webhook: WebhookUrl = format!("{WEBHOOK_PREFIX}abcd-1234").parse().unwrap();
         secrets.save_wecom_webhook(&webhook).unwrap();
         assert_eq!(secrets.clone().load_wecom_webhook().unwrap(), Some(webhook));
+    }
+
+    #[test]
+    fn wechat_mp_secret_roundtrip() {
+        let mut secrets = InMemorySecretStore::default();
+        assert_eq!(secrets.load_wechat_mp_secret().unwrap(), None, "一开始没有");
+        let secret: WeChatMpSecret = "0123456789abcdef0123456789abcdef".parse().unwrap();
+        secrets.save_wechat_mp_secret(&secret).unwrap();
+        assert_eq!(
+            secrets.clone().load_wechat_mp_secret().unwrap(),
+            Some(secret)
+        );
     }
 }

@@ -55,7 +55,7 @@ cargo build --release -p review-monitor # 发布版：target\release\review-moni
 |---|---|
 | `config.toml` | 配置（设置页改的就是它） |
 | `config.toml.bad` | 配置文件损坏时的备份，程序会改用默认值并在顶部提示 |
-| `data.db` | SQLite：评价、推送发件箱、运行状态、登录 cookie（用 Windows 的 DPAPI 加密，只有当前用户能解开）；另有系统消息发件箱、加密保存的企业微信机器人地址 |
+| `data.db` | SQLite：评价、推送发件箱、运行状态、登录 cookie（用 Windows 的 DPAPI 加密，只有当前用户能解开）；另有系统消息发件箱、加密保存的企业微信机器人地址和微信公众号 appsecret |
 | `webview\` | 内嵌浏览器的数据（网页的登录状态） |
 | `logs\` | 按天滚动的日志，保留 14 天 |
 
@@ -87,9 +87,15 @@ enabled = ["toast"]
 enabled = false
 mention_mobiles = ["13800000000"]   # 要 @ 的人的手机号；写 "所有人" 就是 @所有人
 template = "【新差评】{平台} {星级}★\n门店：{门店}\n时间：{时间}\n内容：{内容}"
+
+[notify.wechat_mp]              # 微信公众号测试号模板消息（只有 Windows 版）；appsecret 不在这里，加密存在 data.db
+enabled = false
+app_id = "wx0123456789abcdef"   # 测试号的 appID：wx 开头的 18 位字母数字
+template_id = ""                # 测试号「模板消息接口」里新增的模板的 ID
+open_ids = []                   # 接收人 openid，测试号页面用户列表里复制；开启时至少一个
 ```
 
-推送失败会按 1、5、15、15 分钟重试，第 5 次仍失败就放弃并在界面顶部提示。掉线、恢复、接口连续失败这些系统消息也按同样规则重试，企业微信里不 @ 人。接口连续失败 3 次会提醒一次，同类提醒 6 小时内不重复。
+推送失败会按 1、5、15、15 分钟重试，第 5 次仍失败就放弃并在界面顶部提示。掉线、恢复、接口连续失败这些系统消息也按同样规则重试，企业微信里不 @ 人。微信公众号要发给多人时，有人没收到整条就算失败、按同样规则重试，重试时跳过已经收到的人（只记在内存里，程序重启后最坏多发一遍）。接口连续失败 3 次会提醒一次，同类提醒 6 小时内不重复。
 
 ## 代码结构
 
@@ -102,17 +108,19 @@ crates/core/       rm-core：纯 Rust 核心，只有领域类型、端口、用
                      端口：评价来源 ReviewSource、评价存储 ReviewStore、密钥保管 SecretStore，各带内存实现；
                      review_store_contract.rs 是评价存储的契约测试，内存和 SQLite 两个实现各跑一遍
   src/browsing/      评价页：筛选项、星级细筛、回复字数规则；端口 MerchantConsole（目前只有安卓版有评价页）
-  src/notify/        提醒 Alert、推送渠道端口 Notifier、发件箱分发 Dispatcher、企业微信的消息模板和机器人地址
+  src/notify/        提醒 Alert、推送渠道端口 Notifier、发件箱分发 Dispatcher、企业微信的消息模板和机器人地址、
+                     微信公众号的模板字段（wechat_mp_message.rs）和 appsecret
   src/config.rs      配置类型和校验；config_store.rs 是配置端口 ConfigStore
   src/activation.rs  点通知跳转的 review-monitor:// 链接
 crates/adapters/   rm-adapters：端口的实现，外部依赖全在这里
   src/meituan/       经营宝接口（ureq 直连，Windows、安卓共用）：拼请求、解析 JSON、判断掉线；
                      MeituanClient 同时是评价来源和评价页
   src/sqlite_review_store.rs     SQLite：评价去重、发件箱、系统消息发件箱、运行状态
-  src/sqlite_secret_store.rs     登录 cookie、企业微信机器人地址存进 data.db（Windows 用 dpapi.rs 加密）
+  src/sqlite_secret_store.rs     登录 cookie、企业微信机器人地址、微信公众号 appsecret 存进 data.db（Windows 用 dpapi.rs 加密）
   src/toml_config_store.rs       config.toml 的读写
   src/windows_toast_notifier.rs  Windows 系统通知
   src/wecom_notifier.rs          企业微信群机器人
+  src/wechat_mp_notifier.rs      微信公众号测试号模板消息（换 access_token、逐人发送、发到一半时记住进度）
 crates/app/        Windows 组合根：main.rs 把端口和实现接起来；Slint 界面 + wry 内嵌 WebView + 托盘
   channels.rs  按配置造推送渠道（build_dispatcher）
   webview.rs   WebView 只管登录界面和定位评价

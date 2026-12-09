@@ -8,18 +8,22 @@ mod paths;
 mod tray;
 mod webview;
 
+use channels::{ChannelWarning, SavedSecrets};
 use chrono::Local;
 use paths::Paths;
 use rm_adapters::meituan::MeituanClient;
 use rm_adapters::{
-    SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore, WeComNotifier,
-    WindowsToastNotifier, quiet_http_log, windows_toast_notifier,
+    SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore, WeChatMpNotifier,
+    WeComNotifier, WindowsToastNotifier, quiet_http_log, windows_toast_notifier,
 };
 use rm_core::activation::Activation;
-use rm_core::config::{Config, LoadedConfig, WeComConfig};
+use rm_core::config::{Config, LoadedConfig, WeChatMpConfig, WeComConfig};
 use rm_core::config_store::ConfigStore;
-use rm_core::monitoring::{Credentials, Login, Poller, ReviewFilter, SecretStore};
-use rm_core::notify::{Alert, AlertKind, InvalidWebhookUrl, MessageTemplate, Notifier, WebhookUrl};
+use rm_core::monitoring::{Credentials, Login, Poller, ReviewFilter, SecretError, SecretStore};
+use rm_core::notify::{
+    Alert, AlertKind, InvalidWeChatMpSecret, InvalidWebhookUrl, MessageTemplate, Notifier,
+    WECHAT_MP_TEMPLATE, WeChatMpSecret, WebhookUrl,
+};
 use rm_core::reviews::fmt_star;
 use rm_core::{Platform, ReviewKey, diagnostics};
 use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, SharedString, VecModel};
@@ -114,20 +118,33 @@ fn run() -> anyhow::Result<()> {
     let store = Box::new(SqliteReviewStore::open(&paths.db)?);
     // 和评价存储共用 data.db，在它建好库文件之后再开
     let secrets = Box::new(SqliteSecretStore::open(&paths.db, SecretSealing::Dpapi)?);
-    // 设置页另开一个连接存取机器人地址（Poller 手里那个管登录凭据），同一个库
+    // 设置页另开一个连接存取机器人地址、appsecret（Poller 手里那个管登录凭据），同一个库
     let settings_secrets = RefCell::new(SqliteSecretStore::open(&paths.db, SecretSealing::Dpapi)?);
-    let saved_webhook: Option<WebhookUrl> = settings_secrets
+    let webhook: Option<WebhookUrl> = settings_secrets
         .borrow()
         .load_wecom_webhook()
         .unwrap_or_else(|e| {
             tracing::warn!("读企业微信机器人地址失败: {}", diagnostics::error_chain(&e));
             None
         });
+    let wechat_mp_secret: Option<WeChatMpSecret> = settings_secrets
+        .borrow()
+        .load_wechat_mp_secret()
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "读微信公众号 appsecret 失败: {}",
+                diagnostics::error_chain(&e)
+            );
+            None
+        });
     // 保存设置、发测试消息都要用
-    let saved_webhook = Rc::new(RefCell::new(saved_webhook));
-    let channels = channels::build_channels(&config, saved_webhook.borrow().as_ref());
+    let saved_secrets = Rc::new(RefCell::new(SavedSecrets {
+        webhook,
+        wechat_mp_secret,
+    }));
+    let channels = channels::build_channels(&config, &saved_secrets.borrow());
     // 开了却没加上的渠道，主界面横幅上提示；保存设置时重新算
-    let channel_warning = Rc::new(Cell::new(channels.warning));
+    let channel_warnings = Rc::new(RefCell::new(channels.warnings));
     let poller = Rc::new(RefCell::new(Poller::new(
         config.clone(),
         store,
@@ -138,7 +155,8 @@ fn run() -> anyhow::Result<()> {
 
     let ui = AppWindow::new()?;
     settings_to_ui(&ui, &config);
-    ui.set_s_wecom_webhook_hint(webhook_hint(saved_webhook.borrow().as_ref()).into());
+    secret_hints_to_ui(&ui, &saved_secrets.borrow());
+    ui.set_wechat_mp_template_text(WECHAT_MP_TEMPLATE.into());
     let banner = Rc::new(RefCell::new(config_warning.unwrap_or_default()));
 
     let rows: Rc<VecModel<ReviewRow>> = Rc::new(VecModel::default());
@@ -298,18 +316,24 @@ fn run() -> anyhow::Result<()> {
         let poller = poller.clone();
         let weak_ui = ui.as_weak();
         let banner = banner.clone();
-        let saved_webhook = saved_webhook.clone();
-        let channel_warning = channel_warning.clone();
+        let saved_secrets = saved_secrets.clone();
+        let channel_warnings = channel_warnings.clone();
         // 启动时读过配置以后只有这里还要用 config_store、settings_secrets，直接移进来
         ui.on_save_settings(move || {
             let Some(ui) = weak_ui.upgrade() else { return };
             let config = settings_from_ui(&ui, poller.borrow().config());
+            let typed_webhook = ui.get_s_wecom_webhook();
+            let typed_wechat_mp_secret = ui.get_s_wechat_mp_secret();
+            let typed = TypedSecrets {
+                webhook: &typed_webhook,
+                wechat_mp_secret: &typed_wechat_mp_secret,
+            };
             let outcome = save_settings(
                 &config,
-                &ui.get_s_wecom_webhook(),
+                &typed,
                 &config_store,
                 &mut *settings_secrets.borrow_mut(),
-                saved_webhook.borrow().as_ref(),
+                &saved_secrets.borrow(),
             );
             let saved = match outcome {
                 Ok(saved) => saved,
@@ -319,48 +343,62 @@ fn run() -> anyhow::Result<()> {
                     return;
                 }
             };
-            // 配置文件已经存上：内存里的配置、渠道、地址和界面提示一起换成存下的样子
-            let channels = channels::build_channels(&config, saved.webhook.as_ref());
+            // 配置文件已经存上：内存里的配置、渠道、凭据和界面提示一起换成存下的样子
+            let current = SavedSecrets {
+                webhook: saved.webhook,
+                wechat_mp_secret: saved.wechat_mp_secret,
+            };
+            let channels = channels::build_channels(&config, &current);
             poller
                 .borrow_mut()
                 .set_config(config, channels.dispatcher, Instant::now());
-            channel_warning.set(channels.warning);
-            ui.set_s_wecom_webhook_hint(webhook_hint(saved.webhook.as_ref()).into());
-            *saved_webhook.borrow_mut() = saved.webhook;
+            *channel_warnings.borrow_mut() = channels.warnings;
+            secret_hints_to_ui(&ui, &current);
+            *saved_secrets.borrow_mut() = current;
             banner.borrow_mut().clear();
-            let time = Local::now().format("%H:%M:%S");
+            // 存上了的凭据清掉输入框；没存上的留着，方便直接再点一次保存
+            let mut unsaved = Vec::new();
             match saved.webhook_error {
-                None => {
-                    ui.set_s_wecom_webhook("".into());
-                    ui.set_settings_ok(true);
-                    ui.set_settings_msg(format!("已保存 {time}").into());
-                    tracing::info!("设置已保存");
-                }
-                Some(why) => {
-                    // 输入框里留着新地址，方便直接再点一次保存
-                    ui.set_settings_ok(false);
-                    ui.set_settings_msg(
-                        format!(
-                            "其它设置已保存（{time}），但机器人地址没存上：{why}。仍在用原来的地址，请再点一次保存"
-                        )
-                        .into(),
-                    );
-                }
+                None => ui.set_s_wecom_webhook("".into()),
+                Some(why) => unsaved.push(format!("机器人地址没存上：{why}，仍在用原来的地址")),
+            }
+            match saved.wechat_mp_secret_error {
+                None => ui.set_s_wechat_mp_secret("".into()),
+                Some(why) => unsaved.push(format!("appsecret 没存上：{why}，仍在用原来的")),
+            }
+            let time = Local::now().format("%H:%M:%S");
+            if unsaved.is_empty() {
+                ui.set_settings_ok(true);
+                ui.set_settings_msg(format!("已保存 {time}").into());
+                tracing::info!("设置已保存");
+            } else {
+                ui.set_settings_ok(false);
+                ui.set_settings_msg(
+                    format!(
+                        "其它设置已保存（{time}），但{}。请再点一次保存",
+                        unsaved.join("；")
+                    )
+                    .into(),
+                );
             }
         });
     }
     {
         let weak_ui = ui.as_weak();
+        let saved_secrets = saved_secrets.clone();
         ui.on_test_wecom(move || {
             let Some(ui) = weak_ui.upgrade() else { return };
             let wecom = wecom_from_ui(&ui);
-            let checked = test_webhook(&ui.get_s_wecom_webhook(), saved_webhook.borrow().as_ref())
-                .and_then(|webhook| {
-                    wecom
-                        .validate()
-                        .map(|()| webhook)
-                        .map_err(|problems| problems.join("；"))
-                });
+            let checked = test_webhook(
+                &ui.get_s_wecom_webhook(),
+                saved_secrets.borrow().webhook.as_ref(),
+            )
+            .and_then(|webhook| {
+                wecom
+                    .validate()
+                    .map(|()| webhook)
+                    .map_err(|problems| problems.join("；"))
+            });
             let webhook = match checked {
                 Ok(webhook) => webhook,
                 Err(why) => {
@@ -392,6 +430,65 @@ fn run() -> anyhow::Result<()> {
                         }
                     }
                     ui.set_wecom_testing(false);
+                });
+                if let Err(e) = shown {
+                    tracing::warn!("测试结果没能显示到界面: {e}");
+                }
+            });
+        });
+    }
+    {
+        let weak_ui = ui.as_weak();
+        ui.on_test_wechat_mp(move || {
+            let Some(ui) = weak_ui.upgrade() else { return };
+            // 测试不看开关：按开着的要求查一遍，三项都得填
+            let wechat_mp = WeChatMpConfig {
+                enabled: true,
+                ..wechat_mp_from_ui(&ui)
+            };
+            let checked = test_wechat_mp_secret(
+                &ui.get_s_wechat_mp_secret(),
+                saved_secrets.borrow().wechat_mp_secret.as_ref(),
+            )
+            .and_then(|secret| {
+                wechat_mp
+                    .validate()
+                    .map(|()| secret)
+                    .map_err(|problems| problems.join("；"))
+            });
+            let secret = match checked {
+                Ok(secret) => secret,
+                Err(why) => {
+                    ui.set_wechat_mp_test_ok(false);
+                    ui.set_wechat_mp_test_message(why.into());
+                    return;
+                }
+            };
+            ui.set_wechat_mp_testing(true);
+            ui.set_wechat_mp_test_ok(true);
+            ui.set_wechat_mp_test_message("正在发送…".into());
+            let weak_ui = ui.as_weak();
+            // 换 token、逐个发，网络不好时要等好几秒：在后台线程发，界面不卡。测试消息不进发件箱
+            thread::spawn(move || {
+                let notifier = WeChatMpNotifier::new(&wechat_mp, &secret);
+                let alert = Alert::plain_test_message("看到这条，说明微信公众号提醒已接通。");
+                let outcome = notifier.send(&alert);
+                let recipients = wechat_mp.open_ids.len();
+                let shown = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak_ui.upgrade() else { return };
+                    match outcome {
+                        Ok(()) => {
+                            ui.set_wechat_mp_test_ok(true);
+                            ui.set_wechat_mp_test_message(
+                                format!("测试消息已发给 {recipients} 人，请在微信里查看").into(),
+                            );
+                        }
+                        Err(e) => {
+                            ui.set_wechat_mp_test_ok(false);
+                            ui.set_wechat_mp_test_message(format!("测试失败：{e}").into());
+                        }
+                    }
+                    ui.set_wechat_mp_testing(false);
                 });
                 if let Err(e) = shown {
                     tracing::warn!("测试结果没能显示到界面: {e}");
@@ -570,7 +667,12 @@ fn run() -> anyhow::Result<()> {
                     sync();
                     poller_ref = poller.borrow_mut();
                 }
-                update_status(&ui, &poller_ref, &banner.borrow(), channel_warning.get());
+                update_status(
+                    &ui,
+                    &poller_ref,
+                    &banner.borrow(),
+                    &channel_warnings.borrow(),
+                );
                 if poller_ref.list_dirty {
                     poller_ref.list_dirty = false;
                     refresh_rows(&ui, &poller_ref, &rows);
@@ -633,7 +735,7 @@ fn update_status(
     ui: &AppWindow,
     poller: &Poller,
     banner: &str,
-    channel_warning: Option<channels::ChannelWarning>,
+    channel_warnings: &[ChannelWarning],
 ) {
     let status = &poller.status;
     ui.set_logged_in(match status.login {
@@ -667,7 +769,7 @@ fn update_status(
     };
     ui.set_next_text(format!("{last}{separator}{next}").into());
     let mut text = banner.to_string();
-    if let Some(warning) = channel_warning {
+    for warning in channel_warnings {
         if !text.is_empty() {
             text.push_str("  ");
         }
@@ -743,6 +845,41 @@ fn settings_to_ui(ui: &AppWindow, config: &Config) {
     ui.set_s_wecom_webhook("".into());
     ui.set_s_wecom_mobiles(wecom.mention_mobiles.join("\n").into());
     ui.set_s_wecom_template(wecom.template.clone().into());
+    let wechat_mp = &config.notify.wechat_mp;
+    ui.set_s_wechat_mp_on(wechat_mp.enabled);
+    ui.set_s_wechat_mp_app_id(wechat_mp.app_id.clone().into());
+    ui.set_s_wechat_mp_secret("".into());
+    ui.set_s_wechat_mp_template_id(wechat_mp.template_id.clone().into());
+    ui.set_s_wechat_mp_open_ids(wechat_mp.open_ids.join("\n").into());
+}
+
+/// 机器人地址、appsecret 输入框的占位文字
+fn secret_hints_to_ui(ui: &AppWindow, secrets: &SavedSecrets) {
+    ui.set_s_wecom_webhook_hint(webhook_hint(secrets.webhook.as_ref()).into());
+    let wechat_mp_hint = match &secrets.wechat_mp_secret {
+        Some(secret) => format!("已设置（{}）", secret.masked()),
+        None => "未设置".into(),
+    };
+    ui.set_s_wechat_mp_secret_hint(wechat_mp_hint.into());
+}
+
+/// 设置页「微信公众号」一节的开关、appID、模板 ID、openid（appsecret 另外处理）
+fn wechat_mp_from_ui(ui: &AppWindow) -> WeChatMpConfig {
+    WeChatMpConfig {
+        enabled: ui.get_s_wechat_mp_on(),
+        app_id: ui.get_s_wechat_mp_app_id().trim().to_string(),
+        template_id: ui.get_s_wechat_mp_template_id().trim().to_string(),
+        open_ids: open_ids_from_text(&ui.get_s_wechat_mp_open_ids()),
+    }
+}
+
+/// 一行一个 openid，去掉首尾空白和空行
+fn open_ids_from_text(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|open_id| !open_id.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 /// 设置页「企业微信群」一节的开关、手机号、模板（机器人地址另外处理）
@@ -780,6 +917,26 @@ fn test_webhook(typed: &str, saved: Option<&WebhookUrl>) -> Result<WebhookUrl, S
     parsed.map_err(|e| e.to_string())
 }
 
+/// 发测试消息用哪个 appsecret：输入框里新填的，没有就用已保存的
+fn test_wechat_mp_secret(
+    typed: &str,
+    saved: Option<&WeChatMpSecret>,
+) -> Result<WeChatMpSecret, String> {
+    if typed.trim().is_empty() {
+        return saved
+            .cloned()
+            .ok_or_else(|| "请先填写 appsecret".to_string());
+    }
+    let parsed: Result<WeChatMpSecret, InvalidWeChatMpSecret> = typed.parse();
+    parsed.map_err(|e| e.to_string())
+}
+
+/// 设置页里新填的凭据；空 = 沿用已保存的
+struct TypedSecrets<'a> {
+    webhook: &'a str,
+    wechat_mp_secret: &'a str,
+}
+
 /// [`save_settings`] 存上了配置文件之后的结果
 #[derive(Debug)]
 struct SavedSettings {
@@ -787,25 +944,77 @@ struct SavedSettings {
     webhook: Option<WebhookUrl>,
     /// 新粘贴的地址没存上时，给人看的原因（配置文件已经存上了）
     webhook_error: Option<String>,
+    /// 现在生效的 appsecret，规则同 webhook
+    wechat_mp_secret: Option<WeChatMpSecret>,
+    /// 新填的 appsecret 没存上时，给人看的原因
+    wechat_mp_secret_error: Option<String>,
 }
 
-/// 保存设置：校验 → 存配置文件 → 存新粘贴的机器人地址。
-/// 配置文件没存上返回给人看的原因，这时地址也没动；地址存不上不影响已存上的配置，在结果里报出来
+/// 一个凭据存完的样子
+struct StoredSecret<T> {
+    /// 现在生效的：新的存上了就是它，没填或没存上就是原来的
+    current: Option<T>,
+    /// 新的没存上时给人看的原因
+    error: Option<String>,
+}
+
+/// 有新填的就存，存不上记下原因、沿用原来的
+fn store_secret<T: Clone>(
+    new: Option<T>,
+    saved: Option<&T>,
+    what: &str,
+    save: impl FnOnce(&T) -> Result<(), SecretError>,
+) -> StoredSecret<T> {
+    let Some(new) = new else {
+        return StoredSecret {
+            current: saved.cloned(),
+            error: None,
+        };
+    };
+    match save(&new) {
+        Ok(()) => StoredSecret {
+            current: Some(new),
+            error: None,
+        },
+        Err(e) => {
+            tracing::warn!("保存{what}失败: {}", diagnostics::error_chain(&e));
+            StoredSecret {
+                current: saved.cloned(),
+                error: Some(e.to_string()),
+            }
+        }
+    }
+}
+
+/// 保存设置：校验 → 存配置文件 → 存新粘贴的机器人地址、appsecret。
+/// 配置文件没存上返回给人看的原因，这时凭据也没动；凭据存不上不影响已存上的配置，在结果里报出来
 fn save_settings(
     config: &Config,
-    typed_webhook: &str,
+    typed: &TypedSecrets<'_>,
     config_store: &dyn ConfigStore,
     secrets: &mut dyn SecretStore,
-    saved_webhook: Option<&WebhookUrl>,
+    saved: &SavedSecrets,
 ) -> Result<SavedSettings, String> {
-    let new_webhook: Option<WebhookUrl> = if typed_webhook.trim().is_empty() {
+    let new_webhook: Option<WebhookUrl> = if typed.webhook.trim().is_empty() {
         None
     } else {
-        let parsed: Result<WebhookUrl, InvalidWebhookUrl> = typed_webhook.parse();
+        let parsed: Result<WebhookUrl, InvalidWebhookUrl> = typed.webhook.parse();
         Some(parsed.map_err(|e| e.to_string())?)
     };
-    if config.notify.wecom.enabled && new_webhook.is_none() && saved_webhook.is_none() {
+    let new_wechat_mp_secret: Option<WeChatMpSecret> = if typed.wechat_mp_secret.trim().is_empty() {
+        None
+    } else {
+        let parsed: Result<WeChatMpSecret, InvalidWeChatMpSecret> = typed.wechat_mp_secret.parse();
+        Some(parsed.map_err(|e| e.to_string())?)
+    };
+    if config.notify.wecom.enabled && new_webhook.is_none() && saved.webhook.is_none() {
         return Err("开启企业微信群提醒前，请先填写机器人地址".into());
+    }
+    if config.notify.wechat_mp.enabled
+        && new_wechat_mp_secret.is_none()
+        && saved.wechat_mp_secret.is_none()
+    {
+        return Err("开启微信公众号提醒前，请先填写 appsecret".into());
     }
     config.validate().map_err(|problems| problems.join("；"))?;
     // 配置在前：它没存上就什么都不动，免得库里换了新地址、界面和配置还是旧的
@@ -813,25 +1022,24 @@ fn save_settings(
         tracing::warn!("保存配置失败: {}", diagnostics::error_chain(&e));
         e.to_string()
     })?;
-    let Some(new_webhook) = new_webhook else {
-        return Ok(SavedSettings {
-            webhook: saved_webhook.cloned(),
-            webhook_error: None,
-        });
-    };
-    match secrets.save_wecom_webhook(&new_webhook) {
-        Ok(()) => Ok(SavedSettings {
-            webhook: Some(new_webhook),
-            webhook_error: None,
-        }),
-        Err(e) => {
-            tracing::warn!("保存机器人地址失败: {}", diagnostics::error_chain(&e));
-            Ok(SavedSettings {
-                webhook: saved_webhook.cloned(),
-                webhook_error: Some(e.to_string()),
-            })
-        }
-    }
+    let webhook = store_secret(
+        new_webhook,
+        saved.webhook.as_ref(),
+        "机器人地址",
+        |webhook| secrets.save_wecom_webhook(webhook),
+    );
+    let wechat_mp_secret = store_secret(
+        new_wechat_mp_secret,
+        saved.wechat_mp_secret.as_ref(),
+        "微信公众号 appsecret",
+        |secret| secrets.save_wechat_mp_secret(secret),
+    );
+    Ok(SavedSettings {
+        webhook: webhook.current,
+        webhook_error: webhook.error,
+        wechat_mp_secret: wechat_mp_secret.current,
+        wechat_mp_secret_error: wechat_mp_secret.error,
+    })
 }
 
 fn settings_from_ui(ui: &AppWindow, base: &Config) -> Config {
@@ -857,6 +1065,7 @@ fn settings_from_ui(ui: &AppWindow, base: &Config) -> Config {
         config.notify.enabled.insert(0, "toast".into());
     }
     config.notify.wecom = wecom_from_ui(ui);
+    config.notify.wechat_mp = wechat_mp_from_ui(ui);
     config
 }
 
@@ -1002,10 +1211,10 @@ mod tests {
         let mut secrets = InMemorySecretStore::default();
         let outcome = save_settings(
             &Config::default(),
-            &typed_webhook(),
+            &typed(&typed_webhook(), ""),
             &config_store,
             &mut secrets,
-            None,
+            &SavedSecrets::default(),
         );
         assert!(outcome.is_err(), "配置没存上要报出来");
         assert_eq!(
@@ -1034,10 +1243,174 @@ mod tests {
                 source: "坏了".into(),
             })
         }
+        fn load_wechat_mp_secret(&self) -> Result<Option<WeChatMpSecret>, SecretError> {
+            Ok(None)
+        }
+        fn save_wechat_mp_secret(&mut self, _secret: &WeChatMpSecret) -> Result<(), SecretError> {
+            Err(SecretError::Storage {
+                source: "坏了".into(),
+            })
+        }
     }
 
     fn old_webhook() -> WebhookUrl {
         format!("{}old-0001", WEBHOOK_PREFIX).parse().unwrap()
+    }
+
+    fn saved_webhook() -> SavedSecrets {
+        SavedSecrets {
+            webhook: Some(old_webhook()),
+            ..SavedSecrets::default()
+        }
+    }
+
+    fn typed<'a>(webhook: &'a str, wechat_mp_secret: &'a str) -> TypedSecrets<'a> {
+        TypedSecrets {
+            webhook,
+            wechat_mp_secret,
+        }
+    }
+
+    const NEW_WECHAT_MP_SECRET: &str = "new0123456789abcdef0123456789abc";
+
+    fn old_wechat_mp_secret() -> WeChatMpSecret {
+        "old0123456789abcdef0123456789abc".parse().unwrap()
+    }
+
+    fn wechat_mp_on() -> Config {
+        let mut config = Config::default();
+        config.notify.wechat_mp = WeChatMpConfig {
+            enabled: true,
+            app_id: "wx0123456789abcdef".into(),
+            template_id: "template-0001".into(),
+            open_ids: vec!["o6_bmjrPTlm6_2sgVt7hMZOPfL2M".into()],
+        };
+        config
+    }
+
+    fn working_config_store() -> FakeConfigStore {
+        FakeConfigStore {
+            fail: false,
+            saved: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn wechat_mp_on_needs_a_secret() {
+        let config_store = working_config_store();
+        let outcome = save_settings(
+            &wechat_mp_on(),
+            &typed("", ""),
+            &config_store,
+            &mut InMemorySecretStore::default(),
+            &SavedSecrets::default(),
+        );
+        let why = outcome.unwrap_err();
+        assert!(why.contains("appsecret"), "{why}");
+        assert!(config_store.saved.lock().unwrap().is_none(), "什么都不存");
+        let with_saved = SavedSecrets {
+            wechat_mp_secret: Some(old_wechat_mp_secret()),
+            ..SavedSecrets::default()
+        };
+        let saved = save_settings(
+            &wechat_mp_on(),
+            &typed("", ""),
+            &config_store,
+            &mut InMemorySecretStore::default(),
+            &with_saved,
+        )
+        .expect("已经存过 appsecret 就能开");
+        assert_eq!(saved.wechat_mp_secret, Some(old_wechat_mp_secret()));
+    }
+
+    #[test]
+    fn bad_wechat_mp_secret_saves_nothing() {
+        let config_store = working_config_store();
+        let outcome = save_settings(
+            &Config::default(),
+            &typed("", "不是 appsecret"),
+            &config_store,
+            &mut InMemorySecretStore::default(),
+            &SavedSecrets::default(),
+        );
+        assert!(outcome.unwrap_err().contains("appsecret"));
+        assert!(config_store.saved.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn new_wechat_mp_secret_is_saved_after_config() {
+        let config_store = working_config_store();
+        let mut secrets = InMemorySecretStore::default();
+        let saved = save_settings(
+            &wechat_mp_on(),
+            &typed("", &format!(" {NEW_WECHAT_MP_SECRET}\n")),
+            &config_store,
+            &mut secrets,
+            &SavedSecrets {
+                wechat_mp_secret: Some(old_wechat_mp_secret()),
+                ..saved_webhook()
+            },
+        )
+        .expect("都存上了");
+        let new_secret: WeChatMpSecret = NEW_WECHAT_MP_SECRET.parse().unwrap();
+        assert_eq!(
+            saved.wechat_mp_secret.as_ref(),
+            Some(&new_secret),
+            "换成新的"
+        );
+        assert_eq!(saved.wechat_mp_secret_error, None);
+        assert_eq!(saved.webhook, Some(old_webhook()), "机器人地址不动");
+        assert_eq!(secrets.load_wechat_mp_secret().unwrap(), Some(new_secret));
+        assert_eq!(secrets.load_wecom_webhook().unwrap(), None);
+        assert!(config_store.saved.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn wechat_mp_secret_failure_after_config_saved_is_reported() {
+        let config_store = working_config_store();
+        let saved = save_settings(
+            &Config::default(),
+            &typed("", NEW_WECHAT_MP_SECRET),
+            &config_store,
+            &mut BrokenSecretStore,
+            &SavedSecrets {
+                wechat_mp_secret: Some(old_wechat_mp_secret()),
+                ..SavedSecrets::default()
+            },
+        )
+        .expect("配置存上了");
+        assert!(config_store.saved.lock().unwrap().is_some(), "配置先存上");
+        assert_eq!(
+            saved.wechat_mp_secret,
+            Some(old_wechat_mp_secret()),
+            "还在用原来的"
+        );
+        assert!(saved.wechat_mp_secret_error.is_some(), "没存上要报出来");
+    }
+
+    #[test]
+    fn test_uses_typed_or_saved_wechat_mp_secret() {
+        let old = old_wechat_mp_secret();
+        assert_eq!(test_wechat_mp_secret("", Some(&old)), Ok(old.clone()));
+        let typed: WeChatMpSecret = NEW_WECHAT_MP_SECRET.parse().unwrap();
+        assert_eq!(
+            test_wechat_mp_secret(NEW_WECHAT_MP_SECRET, Some(&old)),
+            Ok(typed)
+        );
+        assert!(
+            test_wechat_mp_secret("", None)
+                .unwrap_err()
+                .contains("appsecret")
+        );
+        assert!(test_wechat_mp_secret("bad", Some(&old)).is_err());
+    }
+
+    #[test]
+    fn open_ids_are_one_per_line() {
+        assert_eq!(
+            open_ids_from_text(" a \n\n b\r\n"),
+            ["a".to_string(), "b".to_string()]
+        );
     }
 
     #[test]
@@ -1048,10 +1421,10 @@ mod tests {
         };
         let saved = save_settings(
             &Config::default(),
-            &typed_webhook(),
+            &typed(&typed_webhook(), ""),
             &config_store,
             &mut BrokenSecretStore,
-            Some(&old_webhook()),
+            &saved_webhook(),
         )
         .expect("配置存上了");
         assert!(config_store.saved.lock().unwrap().is_some(), "配置先存上");
@@ -1068,10 +1441,10 @@ mod tests {
         let mut secrets = InMemorySecretStore::default();
         let saved = save_settings(
             &Config::default(),
-            &typed_webhook(),
+            &typed(&typed_webhook(), ""),
             &config_store,
             &mut secrets,
-            Some(&old_webhook()),
+            &saved_webhook(),
         )
         .expect("都存上了");
         let new_webhook: WebhookUrl = typed_webhook().parse().unwrap();

@@ -3,7 +3,7 @@ name = "rm-adapters"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "rm-core 的适配器：经营宝接口、SQLite、配置文件、加密、Windows 通知、企业微信"
+description = "rm-core 的适配器：经营宝接口、SQLite、配置文件、加密、Windows 通知、企业微信、微信公众号"
 
 [dependencies]
 rm-core = { path = "../core" }

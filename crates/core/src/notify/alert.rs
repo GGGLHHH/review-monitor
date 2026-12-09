@@ -109,6 +109,26 @@ impl Alert {
         }
     }
 
+    /// 设置页给不套企业微信模板的渠道（微信公众号）发的测试消息：只有标题和正文，没有平台、评价 key
+    #[must_use]
+    pub fn plain_test_message(body: impl Into<String>) -> Alert {
+        Self {
+            title: "差评监控：测试消息".into(),
+            body: body.into(),
+            ..Self::system(AlertKind::NewBadReview, "", "")
+        }
+    }
+
+    /// 认出「同一条提醒」用的标识（发件箱重试时，渠道靠它记住发到一半的进度）：
+    /// 差评用评价 key；系统消息、测试消息用 kind + 标题 + 正文
+    #[must_use]
+    pub fn identity(&self) -> String {
+        match &self.review_key {
+            Some(key) => format!("review\n{key}"),
+            None => format!("{}\n{}\n{}", self.kind.as_str(), self.title, self.body),
+        }
+    }
+
     /// 新差评的提醒：标题带平台和星级，正文是发布时间 + 评价内容（太长截断）
     #[must_use]
     pub fn from_review(review: &Review) -> Self {
@@ -221,6 +241,35 @@ mod tests {
         );
         assert_eq!(AlertKind::ApiError.supersedes(), None);
         assert_eq!(AlertKind::NewBadReview.supersedes(), None);
+    }
+
+    #[test]
+    fn identity_tells_alerts_apart() {
+        let bad = Alert::from_review(&review("好难吃", 2.5));
+        let mut same_review = Alert::from_review(&review("改过的内容", 1.0));
+        assert_eq!(bad.identity(), same_review.identity(), "差评只看评价 key");
+        same_review.review_key = Some("dp:2".into());
+        assert_ne!(bad.identity(), same_review.identity());
+        let lost = Alert::system(AlertKind::LoginLost, "需要重新登录", "请打开程序登录。");
+        assert_eq!(
+            lost.identity(),
+            Alert::system(AlertKind::LoginLost, "需要重新登录", "请打开程序登录。").identity()
+        );
+        for other in [
+            Alert::system(AlertKind::ApiError, "需要重新登录", "请打开程序登录。"),
+            Alert::system(AlertKind::LoginLost, "需要重新登录！", "请打开程序登录。"),
+            Alert::system(AlertKind::LoginLost, "需要重新登录", "请打开程序登录"),
+        ] {
+            assert_ne!(lost.identity(), other.identity(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn plain_test_message_has_no_review_fields() {
+        let alert = Alert::plain_test_message("正文");
+        assert_eq!(alert.title, "差评监控：测试消息");
+        assert_eq!(alert.body, "正文");
+        assert_eq!((alert.platform, alert.review_key), (None, None));
     }
 
     #[test]

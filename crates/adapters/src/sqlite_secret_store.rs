@@ -1,12 +1,12 @@
-//! 密钥保管的 SQLite 实现：登录凭据、企业微信机器人地址存在 data.db 的 state 表里
-//! （键 `credentials`、`wecom_webhook`）。
+//! 密钥保管的 SQLite 实现：登录凭据、企业微信机器人地址、微信公众号 appsecret 存在 data.db 的 state 表里
+//! （键 `credentials`、`wecom_webhook`、`wechat_mp_secret`）。
 //!
-//! 机器人地址的值 = 十六进制小写（封装（地址的 UTF-8））。登录凭据的值 = 十六进制小写（封装（JSON））。JSON 的字段和顺序、十六进制、封装方式都和旧版（rm-core 里的
+//! 机器人地址、appsecret 的值 = 十六进制小写（封装（UTF-8 文本））。登录凭据的值 = 十六进制小写（封装（JSON））。JSON 的字段和顺序、十六进制、封装方式都和旧版（rm-core 里的
 //! `Credentials::seal`）一字不差：升级后不用重新登录，退回旧版也能读新版存的。
 #[cfg(windows)]
 use crate::dpapi;
 use rm_core::monitoring::{Credentials, SecretError, SecretStore};
-use rm_core::notify::WebhookUrl;
+use rm_core::notify::{WeChatMpSecret, WebhookUrl};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,6 +17,8 @@ use std::path::Path;
 const CREDENTIALS_KEY: &str = "credentials";
 /// state 表里存企业微信机器人地址的键（新版才有，旧版不读它）
 const WECOM_WEBHOOK_KEY: &str = "wecom_webhook";
+/// state 表里存微信公众号 appsecret 的键
+const WECHAT_MP_SECRET_KEY: &str = "wechat_mp_secret";
 
 /// 存库前怎么封装
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +183,27 @@ impl SecretStore for SqliteSecretStore {
         let sealed = self.seal(webhook.as_str().as_bytes())?;
         self.set_value(WECOM_WEBHOOK_KEY, &hex(&sealed))
     }
+
+    fn load_wechat_mp_secret(&self) -> Result<Option<WeChatMpSecret>, SecretError> {
+        let Some(value) = self.stored_value(WECHAT_MP_SECRET_KEY)? else {
+            return Ok(None);
+        };
+        let secret: Option<WeChatMpSecret> = self
+            .unseal_hex(&value)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| text.parse().ok());
+        if secret.is_none() {
+            tracing::warn!(
+                "保存的微信公众号 appsecret 解不开（换了 Windows 用户或数据损坏），需要重新填写"
+            );
+        }
+        Ok(secret)
+    }
+
+    fn save_wechat_mp_secret(&mut self, secret: &WeChatMpSecret) -> Result<(), SecretError> {
+        let sealed = self.seal(secret.as_str().as_bytes())?;
+        self.set_value(WECHAT_MP_SECRET_KEY, &hex(&sealed))
+    }
 }
 
 #[cfg(test)]
@@ -190,7 +213,7 @@ mod tests {
     #[cfg(windows)]
     use crate::dpapi;
     use rm_core::monitoring::{Credentials, ReviewStore, SecretStore};
-    use rm_core::notify::{WEBHOOK_PREFIX, WebhookUrl};
+    use rm_core::notify::{WEBHOOK_PREFIX, WeChatMpSecret, WebhookUrl};
     use rusqlite::Connection;
     use std::path::PathBuf;
 
@@ -384,6 +407,83 @@ mod tests {
             let not_url = hex(&seal_like_old_version(sealing, b"not a url"));
             write_webhook_state_value(&path, &not_url);
             assert_eq!(secrets.load_wecom_webhook().unwrap(), None, "{sealing:?}");
+        }
+    }
+
+    const WECHAT_MP_SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    fn wechat_mp_secret() -> WeChatMpSecret {
+        WECHAT_MP_SECRET.parse().unwrap()
+    }
+
+    fn wechat_mp_state_value(path: &Path) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT v FROM state WHERE k='wechat_mp_secret'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn write_wechat_mp_state_value(path: &Path, value: &str) {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO state(k,v) VALUES('wechat_mp_secret',?1)",
+                [value],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn wechat_mp_secret_roundtrip_is_not_plaintext() {
+        for sealing in sealings() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = database(&directory);
+            let mut secrets = SqliteSecretStore::open(&path, sealing).unwrap();
+            assert_eq!(
+                secrets.load_wechat_mp_secret().unwrap(),
+                None,
+                "{sealing:?}"
+            );
+            secrets.save_wechat_mp_secret(&wechat_mp_secret()).unwrap();
+            let reopened = SqliteSecretStore::open(&path, sealing).unwrap();
+            assert_eq!(
+                reopened.load_wechat_mp_secret().unwrap(),
+                Some(wechat_mp_secret()),
+                "{sealing:?}"
+            );
+            let stored = wechat_mp_state_value(&path);
+            assert!(!stored.contains(WECHAT_MP_SECRET), "{sealing:?}：{stored}");
+            assert_eq!(
+                reopened.load_wecom_webhook().unwrap(),
+                None,
+                "{sealing:?}：和机器人地址各存各的"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_wechat_mp_secret_is_none() {
+        for sealing in sealings() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = database(&directory);
+            let secrets = SqliteSecretStore::open(&path, sealing).unwrap();
+            write_wechat_mp_state_value(&path, "zz");
+            assert_eq!(
+                secrets.load_wechat_mp_secret().unwrap(),
+                None,
+                "{sealing:?}"
+            );
+            let not_secret = hex(&seal_like_old_version(sealing, b"not a secret!"));
+            write_wechat_mp_state_value(&path, &not_secret);
+            assert_eq!(
+                secrets.load_wechat_mp_secret().unwrap(),
+                None,
+                "{sealing:?}"
+            );
         }
     }
 

@@ -59,11 +59,26 @@ export component SettingsPage inherits Rectangle {
     in property <string> wecom-test-message;
     in property <bool> wecom-test-ok: true;
     in property <bool> wecom-testing: false;
+    in-out property <bool> wechat-mp-on: false;
+    in-out property <string> wechat-mp-app-id;
+    // 新填的 appsecret；空 = 沿用已保存的
+    in-out property <string> wechat-mp-secret;
+    // 「已设置（…1234）」/「未设置」，当输入框的占位文字
+    in property <string> wechat-mp-secret-hint;
+    in-out property <string> wechat-mp-template-id;
+    // 接收人 openid，一行一个
+    in-out property <string> wechat-mp-open-ids;
+    // 要在测试号页面新建的模板内容（Rust 那边给，只读）
+    in property <string> wechat-mp-template-text;
+    in property <string> wechat-mp-test-message;
+    in property <bool> wechat-mp-test-ok: true;
+    in property <bool> wechat-mp-testing: false;
     in property <string> message;
     in property <bool> message-ok: true;
     callback save();
     callback reset();
     callback wecom-test();
+    callback wechat-mp-test();
 
     ScrollView {
         VerticalLayout {
@@ -144,6 +159,55 @@ export component SettingsPage inherits Rectangle {
                         horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; font-size: 13px;
                         text: root.wecom-test-message;
                         color: root.wecom-test-ok ? Theme.good : Theme.bad;
+                    }
+                }
+            }
+
+            Section {
+                title: "微信公众号（测试号）";
+                Row { label: "微信公众号提醒"; hint: "每个接收人在微信里单独收到一条消息；新差评、掉线、恢复、接口连续失败都发。只在常开的那台电脑上开";
+                      Toggle { checked <=> root.wechat-mp-on; } }
+                Field {
+                    label: "appID";
+                    hint: "测试号页面「测试号信息」里的 appID（wx 开头）";
+                    LineEdit { text <=> root.wechat-mp-app-id; }
+                }
+                Field {
+                    label: "appsecret";
+                    hint: "同一处的 appsecret，当密码保管。保存后只显示末 4 位，要改就整段重新填";
+                    // appsecret 能换到发消息的凭据：输入时不显示明文
+                    LineEdit { text <=> root.wechat-mp-secret; placeholder-text: root.wechat-mp-secret-hint; input-type: password; }
+                }
+                Field {
+                    label: "模板 ID";
+                    hint: "测试号页面「模板消息接口」里新增下面这个模板后得到的模板 ID";
+                    LineEdit { text <=> root.wechat-mp-template-id; }
+                }
+                Field {
+                    label: "接收人 openid";
+                    hint: "一行一个；在测试号页面的用户列表里复制（对方先扫测试号二维码关注）";
+                    TextEdit { text <=> root.wechat-mp-open-ids; height: 72px; }
+                }
+                Field {
+                    label: "模板内容";
+                    hint: "新增测试模板时，模板内容照抄这一段";
+                    template-box := TextEdit { text: root.wechat-mp-template-text; read-only: true; height: 130px; }
+                    HorizontalLayout {
+                        alignment: start; spacing: 12px;
+                        PillButton {
+                            text: "复制模板内容";
+                            clicked => { template-box.select-all(); template-box.copy(); template-box.clear-selection(); copied.visible = true; }
+                        }
+                        copied := Text { text: "已复制"; visible: false; color: Theme.good; font-size: 13px; vertical-alignment: center; }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 18px; padding-right: 18px; padding-top: 6px; padding-bottom: 14px; spacing: 12px;
+                    PillButton { text: "发一条测试消息"; enabled: !root.wechat-mp-testing; clicked => { root.wechat-mp-test(); } }
+                    Text {
+                        horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; font-size: 13px;
+                        text: root.wechat-mp-test-message;
+                        color: root.wechat-mp-test-ok ? Theme.good : Theme.bad;
                     }
                 }
             }

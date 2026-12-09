@@ -3,7 +3,9 @@
 //! 文件里的段名、字段名、取值写法都和旧版（rm-core 里 derive serde 的 `Config`）一样：
 //! 新旧版本可以互相读对方保存的文件。默认值只在核心的 `Config::default()` 写一份。
 use rm_core::Platform;
-use rm_core::config::{Config, LoadedConfig, NotifyConfig, PollConfig, RulesConfig, WeComConfig};
+use rm_core::config::{
+    Config, LoadedConfig, NotifyConfig, PollConfig, RulesConfig, WeChatMpConfig, WeComConfig,
+};
 use rm_core::config_store::{ConfigError, ConfigStore};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -61,6 +63,8 @@ struct NotifySection {
     enabled: Vec<String>,
     /// 旧版文件没有这一段：读成默认值（关）；旧版读新版文件时不认识这一段，忽略
     wecom: WeComSection,
+    /// 同上：旧版文件没有这一段就是关
+    wechat_mp: WeChatMpSection,
 }
 
 /// `[notify.wecom]` 段。机器人地址不在这里（经密钥保管加密存）
@@ -70,6 +74,16 @@ struct WeComSection {
     enabled: bool,
     mention_mobiles: Vec<String>,
     template: String,
+}
+
+/// `[notify.wechat_mp]` 段。appsecret 不在这里（经密钥保管加密存）
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct WeChatMpSection {
+    enabled: bool,
+    app_id: String,
+    template_id: String,
+    open_ids: Vec<String>,
 }
 
 /// 文件里平台的写法：`"meituan"`、`"dianping"`
@@ -103,6 +117,11 @@ impl Default for NotifySection {
 impl Default for WeComSection {
     fn default() -> Self {
         Self::from(&WeComConfig::default())
+    }
+}
+impl Default for WeChatMpSection {
+    fn default() -> Self {
+        Self::from(&WeChatMpConfig::default())
     }
 }
 
@@ -181,6 +200,7 @@ impl From<&NotifyConfig> for NotifySection {
         Self {
             enabled: notify.enabled.clone(),
             wecom: WeComSection::from(&notify.wecom),
+            wechat_mp: WeChatMpSection::from(&notify.wechat_mp),
         }
     }
 }
@@ -189,6 +209,7 @@ impl From<NotifySection> for NotifyConfig {
         Self {
             enabled: notify.enabled,
             wecom: notify.wecom.into(),
+            wechat_mp: notify.wechat_mp.into(),
         }
     }
 }
@@ -208,6 +229,27 @@ impl From<WeComSection> for WeComConfig {
             enabled: wecom.enabled,
             mention_mobiles: wecom.mention_mobiles,
             template: wecom.template,
+        }
+    }
+}
+
+impl From<&WeChatMpConfig> for WeChatMpSection {
+    fn from(wechat_mp: &WeChatMpConfig) -> Self {
+        Self {
+            enabled: wechat_mp.enabled,
+            app_id: wechat_mp.app_id.clone(),
+            template_id: wechat_mp.template_id.clone(),
+            open_ids: wechat_mp.open_ids.clone(),
+        }
+    }
+}
+impl From<WeChatMpSection> for WeChatMpConfig {
+    fn from(wechat_mp: WeChatMpSection) -> Self {
+        Self {
+            enabled: wechat_mp.enabled,
+            app_id: wechat_mp.app_id,
+            template_id: wechat_mp.template_id,
+            open_ids: wechat_mp.open_ids,
         }
     }
 }
@@ -290,7 +332,7 @@ impl ConfigStore for TomlConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rm_core::config::WeComConfig;
+    use rm_core::config::{WeChatMpConfig, WeComConfig};
 
     #[test]
     fn corrupt_file_falls_back() {
@@ -428,6 +470,78 @@ enabled = ["toast"]
             .unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("qyapi"), "{text}");
+    }
+
+    fn wechat_mp_on() -> Config {
+        let mut config = Config::default();
+        config.notify.wechat_mp = WeChatMpConfig {
+            enabled: true,
+            app_id: "wx0123456789abcdef".into(),
+            template_id: "ngqIpbwh8bUfcSsECmogfXcV14J0tQlEpBO27izEYtY".into(),
+            open_ids: vec![
+                "o6_bmjrPTlm6_2sgVt7hMZOPfL2M".into(),
+                "o6_bmasdasdsad6_2sgVt7hMZOPfL".into(),
+            ],
+        };
+        config
+    }
+
+    #[test]
+    fn file_without_wechat_mp_section_disables_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, OLD_FILE).unwrap();
+        let loaded = TomlConfigStore::new(path).load();
+        assert_eq!(loaded.warning, None);
+        assert_eq!(loaded.config.notify.wechat_mp, WeChatMpConfig::default());
+    }
+
+    #[test]
+    fn wechat_mp_section_roundtrips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let store = TomlConfigStore::new(path.clone());
+        let config = wechat_mp_on();
+        store.save(&config).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[notify.wechat_mp]"), "{text}");
+        assert!(text.contains("app_id = \"wx0123456789abcdef\""), "{text}");
+        assert_eq!(
+            store.load(),
+            LoadedConfig {
+                config,
+                warning: None
+            }
+        );
+    }
+
+    #[test]
+    fn wechat_mp_is_never_listed_in_notify_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        TomlConfigStore::new(path.clone())
+            .save(&wechat_mp_on())
+            .unwrap();
+        let value: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["notify"]["enabled"],
+            toml::Value::Array(vec![toml::Value::String("toast".into())])
+        );
+        assert_eq!(
+            value["notify"]["wechat_mp"]["enabled"],
+            toml::Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn saved_file_has_no_wechat_mp_secret() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        TomlConfigStore::new(path.clone())
+            .save(&wechat_mp_on())
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("secret"), "{text}");
     }
 
     #[test]

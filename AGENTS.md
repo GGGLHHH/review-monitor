@@ -3,7 +3,7 @@
 美团 / 大众点评差评监控。总览见 `README.md`。代码分三层，依赖只向内指：
 
 - `crates/core`（rm-core）：纯 Rust 核心——领域类型、端口、用例、内存实现。依赖只有 thiserror、chrono、rand、tracing。
-- `crates/adapters`（rm-adapters）：端口的实现，外部依赖都在这里（经营宝 HTTP、SQLite、toml、DPAPI、Windows 通知、企业微信）。
+- `crates/adapters`（rm-adapters）：端口的实现，外部依赖都在这里（经营宝 HTTP、SQLite、toml、DPAPI、Windows 通知、企业微信、微信公众号）。
 - `crates/app`（Windows 版）/ `crates/ffi`（安卓版 `android/` 的 UniFFI 门面）：组合根，启动时把端口接到实现上。
 
 ## 架构

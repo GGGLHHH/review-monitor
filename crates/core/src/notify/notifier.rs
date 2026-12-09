@@ -1,4 +1,4 @@
-//! 推送渠道端口。实现：rm-adapters 的 Windows 系统通知、企业微信群机器人，rm-ffi 里转给安卓的系统通知。
+//! 推送渠道端口。实现：rm-adapters 的 Windows 系统通知、企业微信群机器人、微信公众号模板消息，rm-ffi 里转给安卓的系统通知。
 use super::alert::Alert;
 
 pub trait Notifier: Send + Sync {
