@@ -4,7 +4,8 @@
 //! 不碰网页：网页只用来登录，登录完宿主把 cookie 交给 [`Poller::set_credentials`]，之后就可以关掉网页。
 //! 掉线判断：列表 / 门店明说没登录（[`SourceError::LoginLost`]）就是掉线；回了别的怪东西，再带着 cookie
 //! 问一次登录还在不在，答不上来才算登录失效。掉线后只慢慢探测登录，等用户重新登录。
-use super::credentials::{CookieUpdate, Credentials};
+use super::cookie_update::CookieUpdate;
+use super::credentials::Credentials;
 use super::login::Login;
 use super::review_source::{
     RequestId, ReviewSource, SourceData, SourceError, SourceReply, SourceRequest, UnexpectedReason,
@@ -757,6 +758,14 @@ mod tests {
     };
     use crate::notify::{Notifier, NotifyError};
     use crate::reviews::{Review, ReviewKey};
+    use std::collections::BTreeMap;
+
+    fn cookies(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect()
+    }
     use std::sync::{Arc, Mutex};
 
     /// 把收到的提醒记下来
@@ -969,8 +978,8 @@ mod tests {
             "还没门店缓存，先取门店"
         );
         assert_eq!(
-            first.credentials.header(),
-            "_lxsdk=1; com.sankuai.meishi.fe.kdb-bsid=abc"
+            first.credentials.cookies,
+            cookies(&[("_lxsdk", "1"), ("com.sankuai.meishi.fe.kdb-bsid", "abc")])
         );
         assert_eq!(first.credentials.user_agent, "UA/1");
         let second = harness.next_request();
@@ -1144,8 +1153,8 @@ mod tests {
         let probe = harness.last_request();
         assert_eq!(probe.request, SourceRequest::CheckLogin);
         assert_eq!(
-            probe.credentials.header(),
-            "com.sankuai.meishi.fe.kdb-bsid=new"
+            probe.credentials.cookies,
+            cookies(&[("com.sankuai.meishi.fe.kdb-bsid", "new")])
         );
         assert_eq!(probe.credentials.user_agent, "UA/1", "没给新 UA 就沿用旧的");
         harness.advance(4);
@@ -1337,7 +1346,7 @@ mod tests {
         assert!(harness.poller.cached_store_ids().is_empty());
         let retry = harness.last_request();
         assert_eq!(retry.request, SourceRequest::ListStores);
-        assert!(retry.credentials.header().contains("bsid=other"));
+        assert_eq!(retry.credentials.session(), "other");
     }
 
     #[test]
@@ -1372,12 +1381,16 @@ mod tests {
         harness.advance(4);
         let list = harness.next_request();
         assert_eq!(
-            list.credentials.header(),
-            "_lxsdk=2; com.sankuai.meishi.fe.kdb-bsid=abc; fresh=1"
+            list.credentials.cookies,
+            cookies(&[
+                ("_lxsdk", "2"),
+                ("com.sankuai.meishi.fe.kdb-bsid", "abc"),
+                ("fresh", "1")
+            ])
         );
         let harness = harness.restart();
         assert!(
-            harness.poller.credentials().header().contains("fresh=1"),
+            harness.poller.credentials().cookies.get("fresh") == Some(&"1".to_string()),
             "续发的 cookie 存进了库"
         );
         assert!(
@@ -1386,8 +1399,9 @@ mod tests {
                 .load_credentials()
                 .unwrap()
                 .unwrap()
-                .header()
-                .contains("fresh=1"),
+                .cookies
+                .get("fresh")
+                == Some(&"1".to_string()),
             "交给了密钥保管（存成什么样由适配器的测试管）"
         );
     }

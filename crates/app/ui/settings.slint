@@ -124,7 +124,8 @@ export component SettingsPage inherits Rectangle {
                 Field {
                     label: "机器人地址";
                     hint: "群设置 → 消息推送（群机器人）→ 复制 Webhook 地址。保存后只显示末 4 位，要改就整段重新粘贴";
-                    LineEdit { text <=> root.wecom-webhook; placeholder-text: root.wecom-webhook-hint; }
+                    // 地址里的 key 就是发消息的凭据：输入时不显示明文，免得被旁人或截图看到
+                    LineEdit { text <=> root.wecom-webhook; placeholder-text: root.wecom-webhook-hint; input-type: password; }
                 }
                 Field {
                     label: "要 @ 的人";

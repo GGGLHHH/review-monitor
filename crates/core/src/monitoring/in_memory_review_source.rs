@@ -1,5 +1,6 @@
 //! 评价来源的内存实现。
-use super::credentials::{CookieUpdate, Credentials};
+use super::cookie_update::CookieUpdate;
+use super::credentials::Credentials;
 use super::poller::PAGE_SIZE;
 use super::review_source::{
     RequestId, ReviewPage, ReviewSource, SourceData, SourceError, SourceReply, SourceRequest,

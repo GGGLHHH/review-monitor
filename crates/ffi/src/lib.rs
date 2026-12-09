@@ -6,7 +6,9 @@
 //! 主线程上定时调 `tick()` 驱动轮询。业务逻辑全部在 rm-core 里。
 use chrono::Local;
 use rm_adapters::meituan::{self, MeituanClient};
-use rm_adapters::{SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore};
+use rm_adapters::{
+    SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore, quiet_http_log,
+};
 use rm_core::activation::Activation;
 use rm_core::browsing::{self, Feedback, FeedbackQuery, MerchantConsole, ReplyContent, ReplyError};
 use rm_core::config::{Config, LoadedConfig};
@@ -489,7 +491,8 @@ fn init_logging(directory: &Path) {
     LOG.call_once(|| {
         use tracing_subscriber::prelude::*;
         use tracing_subscriber::{EnvFilter, fmt};
-        let filter = EnvFilter::new("info,rm_core=debug,rm_ffi=debug");
+        // ureq 的 trace 会把请求 URL 打进日志，和 Windows 版一样压到 info
+        let filter = EnvFilter::new(quiet_http_log("info,rm_core=debug,rm_ffi=debug"));
         let file = rolling::Builder::new()
             .rotation(rolling::Rotation::DAILY)
             .filename_prefix("review-monitor")

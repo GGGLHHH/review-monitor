@@ -13,7 +13,7 @@ use paths::Paths;
 use rm_adapters::meituan::MeituanClient;
 use rm_adapters::{
     SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore, WeComNotifier,
-    WindowsToastNotifier, windows_toast_notifier,
+    WindowsToastNotifier, quiet_http_log, windows_toast_notifier,
 };
 use rm_core::activation::Activation;
 use rm_core::config::{Config, LoadedConfig, WeComConfig};
@@ -125,12 +125,14 @@ fn run() -> anyhow::Result<()> {
         });
     // 保存设置、发测试消息都要用
     let saved_webhook = Rc::new(RefCell::new(saved_webhook));
-    let dispatcher = channels::build_dispatcher(&config, saved_webhook.borrow().as_ref());
+    let channels = channels::build_channels(&config, saved_webhook.borrow().as_ref());
+    // 开了却没加上的渠道，主界面横幅上提示；保存设置时重新算
+    let channel_warning = Rc::new(Cell::new(channels.warning));
     let poller = Rc::new(RefCell::new(Poller::new(
         config.clone(),
         store,
         secrets,
-        dispatcher,
+        channels.dispatcher,
         Instant::now(),
     )));
 
@@ -297,6 +299,7 @@ fn run() -> anyhow::Result<()> {
         let weak_ui = ui.as_weak();
         let banner = banner.clone();
         let saved_webhook = saved_webhook.clone();
+        let channel_warning = channel_warning.clone();
         // 启动时读过配置以后只有这里还要用 config_store、settings_secrets，直接移进来
         ui.on_save_settings(move || {
             let Some(ui) = weak_ui.upgrade() else { return };
@@ -308,25 +311,40 @@ fn run() -> anyhow::Result<()> {
                 &mut *settings_secrets.borrow_mut(),
                 saved_webhook.borrow().as_ref(),
             );
-            match outcome {
-                Ok(webhook) => {
-                    let dispatcher = channels::build_dispatcher(&config, webhook.as_ref());
-                    poller
-                        .borrow_mut()
-                        .set_config(config, dispatcher, Instant::now());
-                    ui.set_s_wecom_webhook("".into());
-                    ui.set_s_wecom_webhook_hint(webhook_hint(webhook.as_ref()).into());
-                    *saved_webhook.borrow_mut() = webhook;
-                    banner.borrow_mut().clear();
-                    ui.set_settings_ok(true);
-                    ui.set_settings_msg(
-                        format!("已保存 {}", Local::now().format("%H:%M:%S")).into(),
-                    );
-                    tracing::info!("设置已保存");
-                }
+            let saved = match outcome {
+                Ok(saved) => saved,
                 Err(why) => {
                     ui.set_settings_ok(false);
                     ui.set_settings_msg(format!("没有保存：{why}").into());
+                    return;
+                }
+            };
+            // 配置文件已经存上：内存里的配置、渠道、地址和界面提示一起换成存下的样子
+            let channels = channels::build_channels(&config, saved.webhook.as_ref());
+            poller
+                .borrow_mut()
+                .set_config(config, channels.dispatcher, Instant::now());
+            channel_warning.set(channels.warning);
+            ui.set_s_wecom_webhook_hint(webhook_hint(saved.webhook.as_ref()).into());
+            *saved_webhook.borrow_mut() = saved.webhook;
+            banner.borrow_mut().clear();
+            let time = Local::now().format("%H:%M:%S");
+            match saved.webhook_error {
+                None => {
+                    ui.set_s_wecom_webhook("".into());
+                    ui.set_settings_ok(true);
+                    ui.set_settings_msg(format!("已保存 {time}").into());
+                    tracing::info!("设置已保存");
+                }
+                Some(why) => {
+                    // 输入框里留着新地址，方便直接再点一次保存
+                    ui.set_settings_ok(false);
+                    ui.set_settings_msg(
+                        format!(
+                            "其它设置已保存（{time}），但机器人地址没存上：{why}。仍在用原来的地址，请再点一次保存"
+                        )
+                        .into(),
+                    );
                 }
             }
         });
@@ -552,7 +570,7 @@ fn run() -> anyhow::Result<()> {
                     sync();
                     poller_ref = poller.borrow_mut();
                 }
-                update_status(&ui, &poller_ref, &banner.borrow());
+                update_status(&ui, &poller_ref, &banner.borrow(), channel_warning.get());
                 if poller_ref.list_dirty {
                     poller_ref.list_dirty = false;
                     refresh_rows(&ui, &poller_ref, &rows);
@@ -611,7 +629,12 @@ fn on_reveal_result(
     }
 }
 
-fn update_status(ui: &AppWindow, poller: &Poller, banner: &str) {
+fn update_status(
+    ui: &AppWindow,
+    poller: &Poller,
+    banner: &str,
+    channel_warning: Option<channels::ChannelWarning>,
+) {
     let status = &poller.status;
     ui.set_logged_in(match status.login {
         Login::Unknown => 0,
@@ -644,6 +667,12 @@ fn update_status(ui: &AppWindow, poller: &Poller, banner: &str) {
     };
     ui.set_next_text(format!("{last}{separator}{next}").into());
     let mut text = banner.to_string();
+    if let Some(warning) = channel_warning {
+        if !text.is_empty() {
+            text.push_str("  ");
+        }
+        text.push_str(warning.message());
+    }
     if let Ok(count) = poller.store.gave_up_count()
         && count > 0
     {
@@ -751,35 +780,58 @@ fn test_webhook(typed: &str, saved: Option<&WebhookUrl>) -> Result<WebhookUrl, S
     parsed.map_err(|e| e.to_string())
 }
 
-/// 保存设置：校验 → 存新粘贴的机器人地址 → 存配置文件。
-/// 返回之后要用的机器人地址（新粘贴的或已保存的）；没保存时返回给人看的原因
+/// [`save_settings`] 存上了配置文件之后的结果
+#[derive(Debug)]
+struct SavedSettings {
+    /// 现在生效的机器人地址：新粘贴的存上了就是它，没粘贴或没存上就是原来的
+    webhook: Option<WebhookUrl>,
+    /// 新粘贴的地址没存上时，给人看的原因（配置文件已经存上了）
+    webhook_error: Option<String>,
+}
+
+/// 保存设置：校验 → 存配置文件 → 存新粘贴的机器人地址。
+/// 配置文件没存上返回给人看的原因，这时地址也没动；地址存不上不影响已存上的配置，在结果里报出来
 fn save_settings(
     config: &Config,
     typed_webhook: &str,
     config_store: &dyn ConfigStore,
     secrets: &mut dyn SecretStore,
     saved_webhook: Option<&WebhookUrl>,
-) -> Result<Option<WebhookUrl>, String> {
+) -> Result<SavedSettings, String> {
     let new_webhook: Option<WebhookUrl> = if typed_webhook.trim().is_empty() {
         None
     } else {
         let parsed: Result<WebhookUrl, InvalidWebhookUrl> = typed_webhook.parse();
         Some(parsed.map_err(|e| e.to_string())?)
     };
-    let webhook = new_webhook.clone().or_else(|| saved_webhook.cloned());
-    if config.notify.wecom.enabled && webhook.is_none() {
+    if config.notify.wecom.enabled && new_webhook.is_none() && saved_webhook.is_none() {
         return Err("开启企业微信群提醒前，请先填写机器人地址".into());
     }
-    // 先校验整份配置，免得地址存了、配置却没存上
     config.validate().map_err(|problems| problems.join("；"))?;
-    if let Some(new_webhook) = &new_webhook {
-        secrets.save_wecom_webhook(new_webhook).map_err(|e| {
+    // 配置在前：它没存上就什么都不动，免得库里换了新地址、界面和配置还是旧的
+    config_store.save(config).map_err(|e| {
+        tracing::warn!("保存配置失败: {}", diagnostics::error_chain(&e));
+        e.to_string()
+    })?;
+    let Some(new_webhook) = new_webhook else {
+        return Ok(SavedSettings {
+            webhook: saved_webhook.cloned(),
+            webhook_error: None,
+        });
+    };
+    match secrets.save_wecom_webhook(&new_webhook) {
+        Ok(()) => Ok(SavedSettings {
+            webhook: Some(new_webhook),
+            webhook_error: None,
+        }),
+        Err(e) => {
             tracing::warn!("保存机器人地址失败: {}", diagnostics::error_chain(&e));
-            e.to_string()
-        })?;
+            Ok(SavedSettings {
+                webhook: saved_webhook.cloned(),
+                webhook_error: Some(e.to_string()),
+            })
+        }
     }
-    config_store.save(config).map_err(|e| e.to_string())?;
-    Ok(webhook)
 }
 
 fn settings_from_ui(ui: &AppWindow, base: &Config) -> Config {
@@ -809,8 +861,8 @@ fn settings_from_ui(ui: &AppWindow, base: &Config) -> Config {
 }
 
 fn init_logging(directory: &Path) -> Option<non_blocking::WorkerGuard> {
+    use tracing_subscriber::fmt;
     use tracing_subscriber::prelude::*;
-    use tracing_subscriber::{EnvFilter, fmt};
     let appender = rolling::Builder::new()
         .rotation(rolling::Rotation::DAILY)
         .filename_prefix("review-monitor")
@@ -819,14 +871,23 @@ fn init_logging(directory: &Path) -> Option<non_blocking::WorkerGuard> {
         .build(directory)
         .ok()?;
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    let filter = EnvFilter::try_from_env("RM_LOG")
-        .unwrap_or_else(|_| EnvFilter::new("info,review_monitor=debug,rm_core=debug"));
+    let rm_log = env::var("RM_LOG").ok();
     tracing_subscriber::registry()
-        .with(filter)
+        .with(log_filter(rm_log.as_deref()))
         .with(fmt::layer().with_writer(writer).with_ansi(false))
         .with(fmt::layer().with_writer(io::stderr))
         .init();
     Some(guard)
+}
+
+/// 日志过滤：环境变量 RM_LOG 写了且合法就用它，否则用默认值；末尾都追加压住 ureq 的指令
+fn log_filter(rm_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+    const DEFAULT: &str = "info,review_monitor=debug,rm_core=debug";
+    // 不管 RM_LOG 写了什么，ureq 都压到 info：它的 trace 会把带 key 的机器人地址打进日志
+    rm_log
+        .and_then(|directives| EnvFilter::try_new(quiet_http_log(directives)).ok())
+        .unwrap_or_else(|| EnvFilter::new(quiet_http_log(DEFAULT)))
 }
 
 /// 全局命名互斥量：同一时间只允许一个实例（避免两份程序同时用一个登录态轮询）
@@ -863,4 +924,172 @@ fn message_box(text: &str) {
             MB_OK | MB_ICONINFORMATION,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rm_core::config_store::ConfigError;
+    use rm_core::monitoring::{Credentials, InMemorySecretStore, SecretError};
+    use rm_core::notify::WEBHOOK_PREFIX;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tracing::subscriber::with_default;
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+
+    /// 数一数过了过滤的日志
+    struct Counter(Arc<AtomicUsize>);
+    impl<S: Subscriber> Layer<S> for Counter {
+        fn on_event(&self, _event: &Event<'_>, _context: Context<'_, S>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// 在 rm_log 这个过滤下打一条 ureq 的 trace 和一条本程序的 trace，返回过了过滤的条数
+    fn passed(rm_log: Option<&str>) -> (usize, usize) {
+        let ureq = Arc::new(AtomicUsize::new(0));
+        let ours = Arc::new(AtomicUsize::new(0));
+        let ureq_subscriber = tracing_subscriber::registry()
+            .with(log_filter(rm_log))
+            .with(Counter(ureq.clone()));
+        with_default(ureq_subscriber, || {
+            tracing::trace!(target: "ureq::unversioned::transport", "GET https://x/?key=secret");
+            tracing::trace!(target: "ureq_proto::client", "GET https://x/?key=secret");
+        });
+        let ours_subscriber = tracing_subscriber::registry()
+            .with(log_filter(rm_log))
+            .with(Counter(ours.clone()));
+        with_default(ours_subscriber, || {
+            tracing::trace!(target: "rm_core::notify", "ours");
+        });
+        (ureq.load(Ordering::SeqCst), ours.load(Ordering::SeqCst))
+    }
+
+    /// 配置存进内存；fail 时存不上
+    struct FakeConfigStore {
+        fail: bool,
+        saved: Mutex<Option<Config>>,
+    }
+    impl ConfigStore for FakeConfigStore {
+        fn load(&self) -> LoadedConfig {
+            LoadedConfig {
+                config: Config::default(),
+                warning: None,
+            }
+        }
+        fn save(&self, config: &Config) -> Result<(), ConfigError> {
+            if self.fail {
+                return Err(ConfigError::Storage {
+                    source: "磁盘满了".into(),
+                });
+            }
+            *self.saved.lock().unwrap() = Some(config.clone());
+            Ok(())
+        }
+    }
+
+    fn typed_webhook() -> String {
+        format!("{}new-0002", WEBHOOK_PREFIX)
+    }
+
+    #[test]
+    fn config_failure_leaves_webhook_unsaved() {
+        let config_store = FakeConfigStore {
+            fail: true,
+            saved: Mutex::new(None),
+        };
+        let mut secrets = InMemorySecretStore::default();
+        let outcome = save_settings(
+            &Config::default(),
+            &typed_webhook(),
+            &config_store,
+            &mut secrets,
+            None,
+        );
+        assert!(outcome.is_err(), "配置没存上要报出来");
+        assert_eq!(
+            secrets.load_wecom_webhook().unwrap(),
+            None,
+            "配置没存上，地址也不能先存进去"
+        );
+    }
+
+    /// 什么都存不上
+    struct BrokenSecretStore;
+    impl SecretStore for BrokenSecretStore {
+        fn load_credentials(&self) -> Result<Option<Credentials>, SecretError> {
+            Ok(None)
+        }
+        fn save_credentials(&mut self, _credentials: &Credentials) -> Result<(), SecretError> {
+            Err(SecretError::Storage {
+                source: "坏了".into(),
+            })
+        }
+        fn load_wecom_webhook(&self) -> Result<Option<WebhookUrl>, SecretError> {
+            Ok(None)
+        }
+        fn save_wecom_webhook(&mut self, _webhook: &WebhookUrl) -> Result<(), SecretError> {
+            Err(SecretError::Storage {
+                source: "坏了".into(),
+            })
+        }
+    }
+
+    fn old_webhook() -> WebhookUrl {
+        format!("{}old-0001", WEBHOOK_PREFIX).parse().unwrap()
+    }
+
+    #[test]
+    fn webhook_failure_after_config_saved_is_reported() {
+        let config_store = FakeConfigStore {
+            fail: false,
+            saved: Mutex::new(None),
+        };
+        let saved = save_settings(
+            &Config::default(),
+            &typed_webhook(),
+            &config_store,
+            &mut BrokenSecretStore,
+            Some(&old_webhook()),
+        )
+        .expect("配置存上了");
+        assert!(config_store.saved.lock().unwrap().is_some(), "配置先存上");
+        assert_eq!(saved.webhook, Some(old_webhook()), "还在用原来的地址");
+        assert!(saved.webhook_error.is_some(), "地址没存上要报出来");
+    }
+
+    #[test]
+    fn new_webhook_is_saved_after_config() {
+        let config_store = FakeConfigStore {
+            fail: false,
+            saved: Mutex::new(None),
+        };
+        let mut secrets = InMemorySecretStore::default();
+        let saved = save_settings(
+            &Config::default(),
+            &typed_webhook(),
+            &config_store,
+            &mut secrets,
+            Some(&old_webhook()),
+        )
+        .expect("都存上了");
+        let new_webhook: WebhookUrl = typed_webhook().parse().unwrap();
+        assert_eq!(saved.webhook.as_ref(), Some(&new_webhook), "换成新地址");
+        assert_eq!(saved.webhook_error, None);
+        assert_eq!(secrets.load_wecom_webhook().unwrap(), Some(new_webhook));
+        assert!(config_store.saved.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn ureq_trace_never_reaches_log() {
+        assert_eq!(passed(Some("trace")), (0, 1), "RM_LOG=trace 也压住 ureq");
+        assert_eq!(
+            passed(Some("ureq=trace,ureq_proto=trace,trace")),
+            (0, 1),
+            "点名要 ureq 的 trace 也压住"
+        );
+        assert_eq!(passed(None).0, 0, "默认过滤");
+        assert_eq!(passed(Some("不合法=[")).0, 0, "写错了退回默认");
+    }
 }

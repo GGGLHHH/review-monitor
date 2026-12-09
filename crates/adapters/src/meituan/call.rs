@@ -55,7 +55,7 @@ impl Call {
         };
         let header = |name, value: String| HttpHeader { name, value };
         let mut headers = vec![
-            header("Cookie", credentials.header()),
+            header("Cookie", cookie_header(credentials)),
             header("User-Agent", user_agent),
             header("Referer", REFERER.to_string()),
             header("Accept", "application/json, text/plain, */*".to_string()),
@@ -71,6 +71,16 @@ impl Call {
             body,
         }
     }
+}
+
+/// 浏览器形式的 Cookie 头：`a=1; b=2`（按名字排序）
+fn cookie_header(credentials: &Credentials) -> String {
+    let pairs: Vec<String> = credentials
+        .cookies
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    pairs.join("; ")
 }
 
 impl From<&SourceRequest> for Call {
@@ -131,6 +141,20 @@ mod tests {
             Some(FALLBACK_UA),
             "还没拿到网页的 UA 就用兜底值"
         );
+    }
+
+    #[test]
+    fn cookie_header_joins_pairs() {
+        let credentials = Credentials::from_header(
+            " com.sankuai.meishi.fe.kdb-bsid=abc=; _lxsdk=1 ;bad; =x",
+            "UA/1",
+        );
+        assert_eq!(
+            cookie_header(&credentials),
+            "_lxsdk=1; com.sankuai.meishi.fe.kdb-bsid=abc=",
+            "按名字排序，值里的 = 保留"
+        );
+        assert_eq!(cookie_header(&Credentials::default()), "");
     }
 
     #[test]

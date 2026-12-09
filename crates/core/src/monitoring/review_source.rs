@@ -1,7 +1,8 @@
 //! 评价来源端口：轮询向经营宝要的数据（登录状态、门店、评价列表），按业务形状提问和回答。
 //!
 //! 怎么拼请求、发 HTTP、解析 JSON、判断「没登录」都是适配器的事；Poller 只认这里的类型。
-use super::credentials::{CookieUpdate, Credentials};
+use super::cookie_update::CookieUpdate;
+use super::credentials::Credentials;
 use super::store_id::StoreId;
 use crate::reviews::{Platform, Review, TimeRange};
 
@@ -69,9 +70,9 @@ pub enum SourceError {
 /// [`SourceError::Unexpected`] 的大类：失败计数和「连续失败」提醒按它分开记
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnexpectedReason {
-    /// HTTP 状态码不对
+    /// 经营宝直接报错、拒绝了这次请求（服务出错、限流之类），没给数据
     Status,
-    /// 内容看不懂
+    /// 给了回复，但内容看不懂（接口改版、返回的不是评价）
     Shape,
 }
 

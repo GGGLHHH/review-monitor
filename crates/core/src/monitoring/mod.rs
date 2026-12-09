@@ -1,4 +1,5 @@
 //! 监控：轮询用例 Poller、调度、登录状态与凭据；评价来源、评价存储、密钥保管三个端口及其内存实现。
+mod cookie_update;
 mod credentials;
 mod in_memory_review_source;
 mod in_memory_review_store;
@@ -13,7 +14,8 @@ mod schedule;
 mod secret_store;
 mod store_id;
 
-pub use credentials::{CookieUpdate, Credentials, SESSION_COOKIE};
+pub use cookie_update::CookieUpdate;
+pub use credentials::{Credentials, SESSION_COOKIE};
 pub use in_memory_review_source::{InMemoryReviewSource, SubmittedRequest};
 pub use in_memory_review_store::InMemoryReviewStore;
 pub use in_memory_secret_store::InMemorySecretStore;

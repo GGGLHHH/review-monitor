@@ -82,7 +82,8 @@ impl Notifier for WindowsToastNotifier {
     }
 
     fn send(&self, alert: &Alert) -> Result<(), NotifyError> {
-        self.show(alert).map_err(|e| NotifyError::Unreachable {
+        // 本机系统接口出错不是「连不上」：照常记失败次数，5 次后放弃（发件箱不会每轮都卡在它上面）
+        self.show(alert).map_err(|e| NotifyError::Rejected {
             reason: format!("系统通知出错：{e}"),
         })
     }

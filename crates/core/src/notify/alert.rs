@@ -27,6 +27,19 @@ impl AlertKind {
     }
 }
 
+impl AlertKind {
+    /// 入队这类系统消息时，同一渠道还没发出的哪类消息就作废了：掉线和已恢复互相顶掉，
+    /// 免得网络恢复后群里先收到「已恢复」再收到过时的「需要重新登录」
+    #[must_use]
+    pub fn supersedes(self) -> Option<AlertKind> {
+        match self {
+            Self::LoginLost => Some(Self::LoginRestored),
+            Self::LoginRestored => Some(Self::LoginLost),
+            Self::NewBadReview | Self::ApiError => None,
+        }
+    }
+}
+
 impl FromStr for AlertKind {
     type Err = UnknownAlertKind;
 
@@ -194,6 +207,20 @@ mod tests {
         );
         let system = Alert::system(AlertKind::LoginLost, "t", "b");
         assert_eq!((system.content, system.store_name), (None, None));
+    }
+
+    #[test]
+    fn login_lost_and_restored_supersede_each_other() {
+        assert_eq!(
+            AlertKind::LoginRestored.supersedes(),
+            Some(AlertKind::LoginLost)
+        );
+        assert_eq!(
+            AlertKind::LoginLost.supersedes(),
+            Some(AlertKind::LoginRestored)
+        );
+        assert_eq!(AlertKind::ApiError.supersedes(), None);
+        assert_eq!(AlertKind::NewBadReview.supersedes(), None);
     }
 
     #[test]

@@ -190,8 +190,16 @@ mod tests {
 
     const OK: &str = r#"{"errcode":0,"errmsg":"ok"}"#;
 
-    /// 本机模拟企业微信：接一个请求，回 `status` + `body`，把收到的请求体送进通道。返回 (endpoint, 请求体通道)
-    fn serve_once(status: u16, body: &'static str) -> (String, mpsc::Receiver<String>) {
+    /// 本机模拟的企业微信
+    struct FakeWeCom {
+        /// 带 key 的完整发送地址
+        endpoint: String,
+        /// 收到的请求体
+        received: mpsc::Receiver<String>,
+    }
+
+    /// 本机模拟企业微信：接一个请求，回 `status` + `body`，把收到的请求体送进通道
+    fn serve_once(status: u16, body: &'static str) -> FakeWeCom {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (sender, receiver) = mpsc::channel();
@@ -220,10 +228,10 @@ mod tests {
             reader.get_mut().write_all(reply.as_bytes()).unwrap();
             let _ = sender.send(String::from_utf8(request_body).unwrap());
         });
-        (
-            format!("http://127.0.0.1:{port}/cgi-bin/webhook/send?key=secretkey-0001"),
-            receiver,
-        )
+        FakeWeCom {
+            endpoint: format!("http://127.0.0.1:{port}/cgi-bin/webhook/send?key=secretkey-0001"),
+            received: receiver,
+        }
     }
 
     fn received(receiver: &mpsc::Receiver<String>) -> serde_json::Value {
@@ -260,10 +268,10 @@ mod tests {
 
     #[test]
     fn sends_text_with_mentions() {
-        let (endpoint, receiver) = serve_once(200, OK);
+        let wecom = serve_once(200, OK);
         let alert = Alert::from_review(&review());
-        assert_eq!(notifier(endpoint).send(&alert), Ok(()));
-        let body = received(&receiver);
+        assert_eq!(notifier(wecom.endpoint).send(&alert), Ok(()));
+        let body = received(&wecom.received);
         assert_eq!(body["msgtype"], "text");
         assert_eq!(
             body["text"]["content"],
@@ -277,9 +285,9 @@ mod tests {
 
     #[test]
     fn system_alert_mentions_nobody() {
-        let (endpoint, receiver) = serve_once(200, OK);
-        assert_eq!(notifier(endpoint).send(&login_lost()), Ok(()));
-        let body = received(&receiver);
+        let wecom = serve_once(200, OK);
+        assert_eq!(notifier(wecom.endpoint).send(&login_lost()), Ok(()));
+        let body = received(&wecom.received);
         assert_eq!(body["text"]["content"], "需要重新登录\n请打开程序登录。");
         assert!(
             body["text"].get("mentioned_mobile_list").is_none(),
@@ -288,14 +296,13 @@ mod tests {
     }
 
     fn errcode_failure() -> NotifyError {
-        let (endpoint, _receiver) =
-            serve_once(200, r#"{"errcode":93000,"errmsg":"invalid webhook url"}"#);
-        notifier(endpoint).send(&login_lost()).unwrap_err()
+        let wecom = serve_once(200, r#"{"errcode":93000,"errmsg":"invalid webhook url"}"#);
+        notifier(wecom.endpoint).send(&login_lost()).unwrap_err()
     }
 
     fn http_failure() -> NotifyError {
-        let (endpoint, _receiver) = serve_once(500, "oops");
-        notifier(endpoint).send(&login_lost()).unwrap_err()
+        let wecom = serve_once(500, "oops");
+        notifier(wecom.endpoint).send(&login_lost()).unwrap_err()
     }
 
     fn unreachable_failure() -> NotifyError {

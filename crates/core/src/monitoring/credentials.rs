@@ -4,23 +4,11 @@
 //! 接口续发的 cookie（[`CookieUpdate`]，由评价来源从 Set-Cookie 解析）会更新它，和浏览器的行为一致，
 //! 免得会话因为 cookie 没续上而提前失效。
 //! 存在哪、怎么加密由 [`SecretStore`](super::SecretStore) 的实现决定。
+use super::cookie_update::CookieUpdate;
 use std::collections::BTreeMap;
 
 /// 经营宝的会话凭据（httpOnly），单独带它就能通过鉴权
 pub const SESSION_COOKIE: &str = "com.sankuai.meishi.fe.kdb-bsid";
-
-/// 接口续发的一条 cookie（来源从响应的 Set-Cookie 解析出来），[`Credentials::apply`] 按它更新
-#[derive(Debug, Clone, PartialEq)]
-pub enum CookieUpdate {
-    Set {
-        name: String,
-        value: String,
-    },
-    /// 已过期（Max-Age≤0 或 Expires 已过），删掉
-    Remove {
-        name: String,
-    },
-}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Credentials {
@@ -54,16 +42,6 @@ impl Credentials {
         self.cookies.get(SESSION_COOKIE).map_or("", String::as_str)
     }
 
-    #[must_use]
-    pub fn header(&self) -> String {
-        let pairs: Vec<String> = self
-            .cookies
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect();
-        pairs.join("; ")
-    }
-
     /// 按来源续发的一条 cookie 更新；返回是否有变化
     pub fn apply(&mut self, update: &CookieUpdate) -> bool {
         match update {
@@ -90,14 +68,15 @@ mod tests {
             credentials.cookies["com.sankuai.meishi.fe.kdb-bsid"], "abc=",
             "值里的 = 要保留"
         );
-        assert_eq!(
-            credentials.header(),
-            "_lxsdk=1; com.sankuai.meishi.fe.kdb-bsid=abc="
-        );
+        assert_eq!(credentials.cookies["_lxsdk"], "1");
         assert_eq!(credentials.user_agent, "UA/1");
         assert_eq!(credentials.session(), "abc=");
         assert_eq!(Credentials::from_header("a=1", "").session(), "");
         assert!(Credentials::from_header("", "").is_empty());
+    }
+
+    fn cookie_names(credentials: &Credentials) -> Vec<&str> {
+        credentials.cookies.keys().map(String::as_str).collect()
     }
 
     #[test]
@@ -113,7 +92,8 @@ mod tests {
         assert!(credentials.apply(&set("c", "3")));
         assert!(credentials.apply(&remove("b")));
         assert!(credentials.apply(&remove("c")));
-        assert_eq!(credentials.header(), "a=9");
+        assert_eq!(cookie_names(&credentials), ["a"]);
+        assert_eq!(credentials.cookies["a"], "9");
         assert!(!credentials.apply(&remove("zzz")));
     }
 }

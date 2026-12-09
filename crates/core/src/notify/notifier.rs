@@ -10,10 +10,11 @@ pub trait Notifier: Send + Sync {
 /// 提醒没送到。reason 是给人看的中文原因，会存进发件箱的 last_error
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotifyError {
-    /// 对方明确拒绝（企业微信 errcode≠0、HTTP 非 200、手机没有通知权限）
+    /// 对方明确拒绝或本机出错（企业微信 errcode≠0、HTTP 非 200、手机没有通知权限、Windows 通知接口出错）。
+    /// 发件箱记一次失败，按重试节奏再发，5 次放弃
     #[error("{reason}")]
     Rejected { reason: String },
-    /// 没送到（网络、超时、系统接口出错）
+    /// 连不上对方（网络不通、超时）。发件箱不记失败次数，这一轮不再发这个渠道，留到下一轮
     #[error("{reason}")]
     Unreachable { reason: String },
 }

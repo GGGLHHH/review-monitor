@@ -67,9 +67,11 @@ impl SqliteReviewStore {
                id INTEGER PRIMARY KEY AUTOINCREMENT, notifier TEXT NOT NULL, kind TEXT NOT NULL,
                title TEXT NOT NULL, body TEXT NOT NULL,
                status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
-               next_at INTEGER NOT NULL, last_error TEXT);",
+               next_at INTEGER NOT NULL, last_error TEXT,
+               created_at INTEGER NOT NULL DEFAULT 0);",
             )
             .map_err(backend)?;
+        add_system_outbox_created_at(&connection)?;
         Ok(Self { connection })
     }
 
@@ -157,6 +159,26 @@ impl SqliteReviewStore {
             next_at_ms: row.next_at_ms,
         })
     }
+}
+
+/// 早先建的 system_outbox 没有入队时间列，补上。旧行不知道什么时候入队，记 0：下次发件时当作过期，
+/// 本来也是早该发掉的消息。旧版不读这张表，加列不影响退回旧版
+fn add_system_outbox_created_at(connection: &Connection) -> Result<(), StoreError> {
+    let has_column: bool = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('system_outbox') WHERE name='created_at'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    if !has_column {
+        connection
+            .execute_batch(
+                "ALTER TABLE system_outbox ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(backend)?;
+    }
+    Ok(())
 }
 
 /// 哪个发件箱：两张表的状态列、重试列一样
@@ -333,13 +355,25 @@ impl ReviewStore for SqliteReviewStore {
         alert: &Alert,
         now_ms: i64,
     ) -> Result<i64, StoreError> {
-        self.connection
+        let transaction = self.connection.transaction().map_err(backend)?;
+        if let Some(superseded) = alert.kind.supersedes() {
+            transaction
+                .execute(
+                    "UPDATE system_outbox SET status='superseded'
+                     WHERE notifier=?1 AND kind=?2 AND status='pending'",
+                    params![notifier, superseded.as_str()],
+                )
+                .map_err(backend)?;
+        }
+        transaction
             .execute(
-                "INSERT INTO system_outbox(notifier, kind, title, body, next_at) VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO system_outbox(notifier, kind, title, body, next_at, created_at) VALUES(?1,?2,?3,?4,?5,?5)",
                 params![notifier, alert.kind.as_str(), alert.title, alert.body, now_ms],
             )
             .map_err(backend)?;
-        Ok(self.connection.last_insert_rowid())
+        let id = transaction.last_insert_rowid();
+        transaction.commit().map_err(backend)?;
+        Ok(id)
     }
 
     fn due_system_outbox(&self, now_ms: i64) -> Result<Vec<SystemOutboxItem>, StoreError> {
@@ -375,6 +409,17 @@ impl ReviewStore for SqliteReviewStore {
 
     fn system_outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError> {
         self.outbox_status_in(OutboxTable::System, id)
+    }
+
+    fn expire_system_outbox(&mut self, created_before_ms: i64) -> Result<u32, StoreError> {
+        let expired = self
+            .connection
+            .execute(
+                "UPDATE system_outbox SET status='expired' WHERE status='pending' AND created_at<?1",
+                [created_before_ms],
+            )
+            .map_err(backend)?;
+        Ok(u32::try_from(expired).unwrap_or(u32::MAX))
     }
 
     fn gave_up_count(&self) -> Result<u32, StoreError> {
@@ -572,6 +617,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restored_supersedes_pending_login_lost() {
+        review_store_contract::restored_supersedes_pending_login_lost(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn login_lost_supersedes_pending_restored() {
+        review_store_contract::login_lost_supersedes_pending_restored(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn stale_system_outbox_expires() {
+        review_store_contract::stale_system_outbox_expires(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
     fn review(platform: Platform, feedback_id: i64, star: f32) -> Review {
         Review {
             key: ReviewKey {
@@ -675,6 +741,38 @@ mod tests {
         let alert = Alert::system(AlertKind::ApiError, "t", "b");
         let id = store.enqueue_system("toast", &alert, NOW).unwrap();
         assert_eq!(store.due_system_outbox(NOW).unwrap()[0].id, id, "新表能用");
+    }
+
+    /// 早先建的 system_outbox 没有入队时间列：打开时补上，旧行按「很早以前入队」算，下次发件时过期
+    #[test]
+    fn system_outbox_gains_created_at_on_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE system_outbox(
+                       id INTEGER PRIMARY KEY AUTOINCREMENT, notifier TEXT NOT NULL, kind TEXT NOT NULL,
+                       title TEXT NOT NULL, body TEXT NOT NULL,
+                       status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+                       next_at INTEGER NOT NULL, last_error TEXT);
+                     INSERT INTO system_outbox(notifier, kind, title, body, next_at)
+                       VALUES('wecom','login_lost','t','b',0);",
+                )
+                .unwrap();
+        }
+        let mut store = SqliteReviewStore::open(&path).unwrap();
+        assert_eq!(store.due_system_outbox(NOW).unwrap().len(), 1, "旧行还在");
+        let fresh = store
+            .enqueue_system("wecom", &Alert::system(AlertKind::ApiError, "t", "b"), NOW)
+            .unwrap();
+        assert_eq!(store.expire_system_outbox(NOW).unwrap(), 1, "旧行过期");
+        let due = store.due_system_outbox(NOW).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, fresh, "新入队的照常发");
+        drop(store);
+        SqliteReviewStore::open(&path).expect("再次打开不重复加列");
     }
 
     /// 旧版写下的库：门店缓存、「已提醒掉线」标记、已发送的发件项，新版照读

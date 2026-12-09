@@ -44,6 +44,8 @@ struct SystemOutboxRow {
     id: i64,
     notifier: String,
     alert: Alert,
+    /// 入队时间（毫秒），过期按它算
+    created_ms: i64,
     delivery: Delivery,
 }
 
@@ -80,6 +82,15 @@ impl Delivery {
             AfterFailure::RetryAt { next_at_ms } => self.next_at_ms = next_at_ms,
             AfterFailure::GiveUp => self.state = OutboxState::GaveUp,
         }
+    }
+
+    /// 还没发出就不再发了（作废、过期）
+    fn drop_pending(&mut self, state: OutboxState) -> bool {
+        if self.state != OutboxState::Pending {
+            return false;
+        }
+        self.state = state;
+        true
     }
 
     fn status(&self) -> OutboxStatus {
@@ -282,12 +293,20 @@ impl ReviewStore for InMemoryReviewStore {
         now_ms: i64,
     ) -> Result<i64, StoreError> {
         let mut data = self.data()?;
+        if let Some(superseded) = alert.kind.supersedes() {
+            for row in &mut data.system_outbox {
+                if row.notifier == notifier && row.alert.kind == superseded {
+                    row.delivery.drop_pending(OutboxState::Superseded);
+                }
+            }
+        }
         data.last_system_outbox_id += 1;
         let id = data.last_system_outbox_id;
         data.system_outbox.push(SystemOutboxRow {
             id,
             notifier: notifier.to_string(),
             alert: Alert::system(alert.kind, alert.title.clone(), alert.body.clone()),
+            created_ms: now_ms,
             delivery: Delivery::new(now_ms),
         });
         Ok(id)
@@ -324,6 +343,18 @@ impl ReviewStore for InMemoryReviewStore {
 
     fn system_outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError> {
         Ok(self.data()?.system_outbox_row(id)?.delivery.status())
+    }
+
+    fn expire_system_outbox(&mut self, created_before_ms: i64) -> Result<u32, StoreError> {
+        let mut data = self.data()?;
+        let mut expired = 0;
+        for row in &mut data.system_outbox {
+            if row.created_ms < created_before_ms && row.delivery.drop_pending(OutboxState::Expired)
+            {
+                expired += 1;
+            }
+        }
+        Ok(expired)
     }
 
     fn gave_up_count(&self) -> Result<u32, StoreError> {
@@ -452,6 +483,25 @@ mod tests {
         review_store_contract::unknown_system_outbox_id_is_missing(
             &mut InMemoryReviewStore::default(),
         );
+    }
+
+    #[test]
+    fn restored_supersedes_pending_login_lost() {
+        review_store_contract::restored_supersedes_pending_login_lost(
+            &mut InMemoryReviewStore::default(),
+        );
+    }
+
+    #[test]
+    fn login_lost_supersedes_pending_restored() {
+        review_store_contract::login_lost_supersedes_pending_restored(
+            &mut InMemoryReviewStore::default(),
+        );
+    }
+
+    #[test]
+    fn stale_system_outbox_expires() {
+        review_store_contract::stale_system_outbox_expires(&mut InMemoryReviewStore::default());
     }
 
     #[test]

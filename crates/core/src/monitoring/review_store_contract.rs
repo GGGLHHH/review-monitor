@@ -534,3 +534,140 @@ pub fn unknown_system_outbox_id_is_missing(store: &mut dyn ReviewStore) {
         "把不存在的系统发件项标已发"
     );
 }
+
+fn login_restored() -> Alert {
+    Alert::system(
+        AlertKind::LoginRestored,
+        "差评监控：已恢复",
+        "登录已恢复，监控继续。",
+    )
+}
+
+fn system_state(store: &dyn ReviewStore, id: i64) -> OutboxState {
+    store.system_outbox_status(id).expect("查状态").state
+}
+
+/// 入队「已恢复」时，同一渠道还没发出的「需要重新登录」作废；别的渠道、已发出的不动，作废的不算放弃。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn restored_supersedes_pending_login_lost(store: &mut dyn ReviewStore) {
+    let sent_lost = store
+        .enqueue_system("wecom", &login_lost(), NOW)
+        .expect("系统消息入队");
+    store.mark_system_sent(sent_lost).expect("标已发");
+    let pending_lost = store
+        .enqueue_system("wecom", &login_lost(), NOW)
+        .expect("系统消息入队");
+    let other_channel = store
+        .enqueue_system("toast", &login_lost(), NOW)
+        .expect("系统消息入队");
+    let api_error = store
+        .enqueue_system("wecom", &Alert::system(AlertKind::ApiError, "t", "b"), NOW)
+        .expect("系统消息入队");
+    let restored = store
+        .enqueue_system("wecom", &login_restored(), NOW)
+        .expect("系统消息入队");
+    assert_eq!(
+        system_state(store, pending_lost),
+        OutboxState::Superseded,
+        "没发出的掉线消息作废"
+    );
+    assert_eq!(
+        system_state(store, sent_lost),
+        OutboxState::Sent,
+        "已发出的不动"
+    );
+    assert_eq!(
+        system_state(store, other_channel),
+        OutboxState::Pending,
+        "别的渠道不动"
+    );
+    assert_eq!(
+        system_state(store, api_error),
+        OutboxState::Pending,
+        "别的类型不动"
+    );
+    let due: Vec<i64> = store
+        .due_system_outbox(NOW)
+        .expect("取系统发件箱")
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(due, [other_channel, api_error, restored], "作废的不再取");
+    assert_eq!(store.gave_up_count().expect("计数"), 0, "作废不算放弃");
+}
+
+/// 入队「需要重新登录」时，同一渠道还没发出的「已恢复」作废（等重试的也算没发出）。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn login_lost_supersedes_pending_restored(store: &mut dyn ReviewStore) {
+    let restored = store
+        .enqueue_system("wecom", &login_restored(), NOW)
+        .expect("系统消息入队");
+    store
+        .mark_system_failed(restored, NOW, "boom")
+        .expect("记失败");
+    let lost = store
+        .enqueue_system("wecom", &login_lost(), NOW)
+        .expect("系统消息入队");
+    assert_eq!(
+        system_state(store, restored),
+        OutboxState::Superseded,
+        "等重试的已恢复消息作废"
+    );
+    assert_eq!(system_state(store, lost), OutboxState::Pending, "新的待发");
+    assert_eq!(store.gave_up_count().expect("计数"), 0, "作废不算放弃");
+}
+
+/// 入队时间早于给定时间、还没发出的系统消息标成过期；按入队时间算，不看重试排到了什么时候。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn stale_system_outbox_expires(store: &mut dyn ReviewStore) {
+    const MINUTE: i64 = 60_000;
+    let old = store
+        .enqueue_system("wecom", &login_lost(), NOW)
+        .expect("系统消息入队");
+    store
+        .mark_system_failed(old, NOW + 20 * MINUTE, "boom")
+        .expect("记失败");
+    let old_sent = store
+        .enqueue_system("toast", &login_lost(), NOW)
+        .expect("系统消息入队");
+    store.mark_system_sent(old_sent).expect("标已发");
+    let fresh = store
+        .enqueue_system(
+            "wecom",
+            &Alert::system(AlertKind::ApiError, "t", "b"),
+            NOW + 10 * MINUTE,
+        )
+        .expect("系统消息入队");
+    let expired = store
+        .expire_system_outbox(NOW + 10 * MINUTE)
+        .expect("标过期");
+    assert_eq!(expired, 1, "只有入队早于这个时间、还没发出的那条");
+    assert_eq!(system_state(store, old), OutboxState::Expired, "旧的过期");
+    assert_eq!(
+        system_state(store, old_sent),
+        OutboxState::Sent,
+        "已发出的不动"
+    );
+    assert_eq!(
+        system_state(store, fresh),
+        OutboxState::Pending,
+        "入队时间不早于给定时间的不动"
+    );
+    let due: Vec<i64> = store
+        .due_system_outbox(i64::MAX)
+        .expect("取系统发件箱")
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(due, [fresh], "过期的不再取");
+    assert_eq!(store.gave_up_count().expect("计数"), 0, "过期不算放弃");
+}

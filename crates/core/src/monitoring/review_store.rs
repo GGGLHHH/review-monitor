@@ -47,7 +47,10 @@ pub trait ReviewStore: Send {
 
     fn outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError>;
 
-    /// 系统消息（掉线、恢复、接口异常）给一个渠道入队：待发、0 次、现在就可以发。返回发件项 id
+    /// 系统消息（掉线、恢复、接口异常）给一个渠道入队：待发、0 次、现在就可以发，记下入队时间。返回发件项 id。
+    ///
+    /// 同一渠道还没发出的、被它顶掉的那类消息（[`AlertKind::supersedes`](crate::notify::AlertKind::supersedes)）
+    /// 标成 [`OutboxState::Superseded`]，不再发
     fn enqueue_system(
         &mut self,
         notifier: &str,
@@ -65,7 +68,10 @@ pub trait ReviewStore: Send {
 
     fn system_outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError>;
 
-    /// 放弃发送的条数（界面上提示）：评价发件箱和系统消息发件箱合计
+    /// 入队时间早于 `created_before_ms` 还没发出的系统消息标成 [`OutboxState::Expired`]，不再发。返回标了几条
+    fn expire_system_outbox(&mut self, created_before_ms: i64) -> Result<u32, StoreError>;
+
+    /// 放弃发送的条数（界面上提示）：评价发件箱和系统消息发件箱合计。作废、过期的不算
     fn gave_up_count(&self) -> Result<u32, StoreError>;
 
     /// 上次取到的门店；没有、空串、读不懂都返回空
@@ -147,16 +153,22 @@ pub enum OutboxState {
     Sent,
     /// 失败太多次，放弃了
     GaveUp,
+    /// 系统消息：还没发出就被相反的消息顶掉（掉线 ↔ 已恢复），不再发
+    Superseded,
+    /// 系统消息：太久没发出去，内容已经过时，不再发
+    Expired,
 }
 
 impl OutboxState {
-    /// 库里存的文本：`pending` / `sent` / `gave_up`
+    /// 库里存的文本：`pending` / `sent` / `gave_up` / `superseded` / `expired`
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Sent => "sent",
             Self::GaveUp => "gave_up",
+            Self::Superseded => "superseded",
+            Self::Expired => "expired",
         }
     }
 }
@@ -169,6 +181,8 @@ impl FromStr for OutboxState {
             "pending" => Ok(Self::Pending),
             "sent" => Ok(Self::Sent),
             "gave_up" => Ok(Self::GaveUp),
+            "superseded" => Ok(Self::Superseded),
+            "expired" => Ok(Self::Expired),
             other => Err(UnknownOutboxState {
                 text: other.to_string(),
             }),
@@ -176,7 +190,7 @@ impl FromStr for OutboxState {
     }
 }
 
-/// 库里的发件状态不是 `pending` / `sent` / `gave_up` 之一
+/// 库里的发件状态不是 [`OutboxState::as_str`] 给出的文本之一
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("不认识的发件状态 {text:?}")]
 pub struct UnknownOutboxState {
@@ -189,7 +203,13 @@ mod tests {
 
     #[test]
     fn outbox_state_text_roundtrip() {
-        for state in [OutboxState::Pending, OutboxState::Sent, OutboxState::GaveUp] {
+        for state in [
+            OutboxState::Pending,
+            OutboxState::Sent,
+            OutboxState::GaveUp,
+            OutboxState::Superseded,
+            OutboxState::Expired,
+        ] {
             let parsed: OutboxState = state.as_str().parse().unwrap();
             assert_eq!(parsed, state);
         }
