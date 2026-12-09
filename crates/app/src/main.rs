@@ -12,14 +12,14 @@ use chrono::Local;
 use paths::Paths;
 use rm_adapters::meituan::MeituanClient;
 use rm_adapters::{
-    SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore, WindowsToastNotifier,
-    windows_toast_notifier,
+    SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore, WeComNotifier,
+    WindowsToastNotifier, windows_toast_notifier,
 };
 use rm_core::activation::Activation;
-use rm_core::config::{Config, LoadedConfig};
+use rm_core::config::{Config, LoadedConfig, WeComConfig};
 use rm_core::config_store::ConfigStore;
-use rm_core::monitoring::{Credentials, Login, Poller, ReviewFilter};
-use rm_core::notify::{Alert, AlertKind, Notifier};
+use rm_core::monitoring::{Credentials, Login, Poller, ReviewFilter, SecretStore};
+use rm_core::notify::{Alert, AlertKind, InvalidWebhookUrl, MessageTemplate, Notifier, WebhookUrl};
 use rm_core::reviews::fmt_star;
 use rm_core::{Platform, ReviewKey, diagnostics};
 use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, SharedString, VecModel};
@@ -28,7 +28,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use std::{env, io, ptr};
+use std::{env, io, ptr, thread};
 use tracing_appender::{non_blocking, rolling};
 use ui::{AppWindow, ReviewRow};
 use webview::{Host, Inbox, PageMessage};
@@ -114,7 +114,18 @@ fn run() -> anyhow::Result<()> {
     let store = Box::new(SqliteReviewStore::open(&paths.db)?);
     // 和评价存储共用 data.db，在它建好库文件之后再开
     let secrets = Box::new(SqliteSecretStore::open(&paths.db, SecretSealing::Dpapi)?);
-    let dispatcher = channels::build_dispatcher(&config);
+    // 设置页另开一个连接存取机器人地址（Poller 手里那个管登录凭据），同一个库
+    let settings_secrets = RefCell::new(SqliteSecretStore::open(&paths.db, SecretSealing::Dpapi)?);
+    let saved_webhook: Option<WebhookUrl> = settings_secrets
+        .borrow()
+        .load_wecom_webhook()
+        .unwrap_or_else(|e| {
+            tracing::warn!("读企业微信机器人地址失败: {}", diagnostics::error_chain(&e));
+            None
+        });
+    // 保存设置、发测试消息都要用
+    let saved_webhook = Rc::new(RefCell::new(saved_webhook));
+    let dispatcher = channels::build_dispatcher(&config, saved_webhook.borrow().as_ref());
     let poller = Rc::new(RefCell::new(Poller::new(
         config.clone(),
         store,
@@ -125,6 +136,7 @@ fn run() -> anyhow::Result<()> {
 
     let ui = AppWindow::new()?;
     settings_to_ui(&ui, &config);
+    ui.set_s_wecom_webhook_hint(webhook_hint(saved_webhook.borrow().as_ref()).into());
     let banner = Rc::new(RefCell::new(config_warning.unwrap_or_default()));
 
     let rows: Rc<VecModel<ReviewRow>> = Rc::new(VecModel::default());
@@ -284,16 +296,27 @@ fn run() -> anyhow::Result<()> {
         let poller = poller.clone();
         let weak_ui = ui.as_weak();
         let banner = banner.clone();
-        // 启动时读过配置以后只有这里还要用 config_store，直接移进来
+        let saved_webhook = saved_webhook.clone();
+        // 启动时读过配置以后只有这里还要用 config_store、settings_secrets，直接移进来
         ui.on_save_settings(move || {
             let Some(ui) = weak_ui.upgrade() else { return };
             let config = settings_from_ui(&ui, poller.borrow().config());
-            match config_store.save(&config) {
-                Ok(()) => {
-                    let dispatcher = channels::build_dispatcher(&config);
+            let outcome = save_settings(
+                &config,
+                &ui.get_s_wecom_webhook(),
+                &config_store,
+                &mut *settings_secrets.borrow_mut(),
+                saved_webhook.borrow().as_ref(),
+            );
+            match outcome {
+                Ok(webhook) => {
+                    let dispatcher = channels::build_dispatcher(&config, webhook.as_ref());
                     poller
                         .borrow_mut()
                         .set_config(config, dispatcher, Instant::now());
+                    ui.set_s_wecom_webhook("".into());
+                    ui.set_s_wecom_webhook_hint(webhook_hint(webhook.as_ref()).into());
+                    *saved_webhook.borrow_mut() = webhook;
                     banner.borrow_mut().clear();
                     ui.set_settings_ok(true);
                     ui.set_settings_msg(
@@ -301,11 +324,61 @@ fn run() -> anyhow::Result<()> {
                     );
                     tracing::info!("设置已保存");
                 }
-                Err(e) => {
+                Err(why) => {
                     ui.set_settings_ok(false);
-                    ui.set_settings_msg(format!("没有保存：{e}").into());
+                    ui.set_settings_msg(format!("没有保存：{why}").into());
                 }
             }
+        });
+    }
+    {
+        let weak_ui = ui.as_weak();
+        ui.on_test_wecom(move || {
+            let Some(ui) = weak_ui.upgrade() else { return };
+            let wecom = wecom_from_ui(&ui);
+            let checked = test_webhook(&ui.get_s_wecom_webhook(), saved_webhook.borrow().as_ref())
+                .and_then(|webhook| {
+                    wecom
+                        .validate()
+                        .map(|()| webhook)
+                        .map_err(|problems| problems.join("；"))
+                });
+            let webhook = match checked {
+                Ok(webhook) => webhook,
+                Err(why) => {
+                    ui.set_wecom_test_ok(false);
+                    ui.set_wecom_test_message(why.into());
+                    return;
+                }
+            };
+            // 上面校验过，解析不了只会是程序写错
+            let template: MessageTemplate = wecom.template.parse().unwrap_or_default();
+            ui.set_wecom_testing(true);
+            ui.set_wecom_test_ok(true);
+            ui.set_wecom_test_message("正在发送…".into());
+            let weak_ui = ui.as_weak();
+            // 网络不好时要等好几秒：在后台线程发，界面不卡。测试消息不进发件箱
+            thread::spawn(move || {
+                let notifier = WeComNotifier::new(&webhook, wecom.mention_mobiles, template);
+                let outcome = notifier.send(&Alert::test_message(Local::now()));
+                let shown = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak_ui.upgrade() else { return };
+                    match outcome {
+                        Ok(()) => {
+                            ui.set_wecom_test_ok(true);
+                            ui.set_wecom_test_message("测试消息已发出，请到群里查看".into());
+                        }
+                        Err(e) => {
+                            ui.set_wecom_test_ok(false);
+                            ui.set_wecom_test_message(format!("测试失败：{e}").into());
+                        }
+                    }
+                    ui.set_wecom_testing(false);
+                });
+                if let Err(e) = shown {
+                    tracing::warn!("测试结果没能显示到界面: {e}");
+                }
+            });
         });
     }
     {
@@ -636,6 +709,77 @@ fn settings_to_ui(ui: &AppWindow, config: &Config) {
     ui.set_s_only_unreplied(config.rules.only_unreplied);
     ui.set_s_alert_existing(config.rules.alert_existing_on_first_run);
     ui.set_s_toast_on(config.notify.enabled.iter().any(|n| n == "toast"));
+    let wecom = &config.notify.wecom;
+    ui.set_s_wecom_on(wecom.enabled);
+    ui.set_s_wecom_webhook("".into());
+    ui.set_s_wecom_mobiles(wecom.mention_mobiles.join("\n").into());
+    ui.set_s_wecom_template(wecom.template.clone().into());
+}
+
+/// 设置页「企业微信群」一节的开关、手机号、模板（机器人地址另外处理）
+fn wecom_from_ui(ui: &AppWindow) -> WeComConfig {
+    let mobiles = ui.get_s_wecom_mobiles();
+    WeComConfig {
+        enabled: ui.get_s_wecom_on(),
+        // 一行一个，去掉首尾空白和空行
+        mention_mobiles: mobiles
+            .lines()
+            .map(str::trim)
+            .filter(|mobile| !mobile.is_empty())
+            .map(String::from)
+            .collect(),
+        template: ui.get_s_wecom_template().to_string(),
+    }
+}
+
+/// 机器人地址输入框的占位文字
+fn webhook_hint(webhook: Option<&WebhookUrl>) -> String {
+    match webhook {
+        Some(webhook) => format!("已设置（{}）", webhook.masked()),
+        None => "未设置".into(),
+    }
+}
+
+/// 发测试消息用哪个地址：输入框里新粘贴的，没有就用已保存的
+fn test_webhook(typed: &str, saved: Option<&WebhookUrl>) -> Result<WebhookUrl, String> {
+    if typed.trim().is_empty() {
+        return saved
+            .cloned()
+            .ok_or_else(|| "请先填写机器人地址".to_string());
+    }
+    let parsed: Result<WebhookUrl, InvalidWebhookUrl> = typed.parse();
+    parsed.map_err(|e| e.to_string())
+}
+
+/// 保存设置：校验 → 存新粘贴的机器人地址 → 存配置文件。
+/// 返回之后要用的机器人地址（新粘贴的或已保存的）；没保存时返回给人看的原因
+fn save_settings(
+    config: &Config,
+    typed_webhook: &str,
+    config_store: &dyn ConfigStore,
+    secrets: &mut dyn SecretStore,
+    saved_webhook: Option<&WebhookUrl>,
+) -> Result<Option<WebhookUrl>, String> {
+    let new_webhook: Option<WebhookUrl> = if typed_webhook.trim().is_empty() {
+        None
+    } else {
+        let parsed: Result<WebhookUrl, InvalidWebhookUrl> = typed_webhook.parse();
+        Some(parsed.map_err(|e| e.to_string())?)
+    };
+    let webhook = new_webhook.clone().or_else(|| saved_webhook.cloned());
+    if config.notify.wecom.enabled && webhook.is_none() {
+        return Err("开启企业微信群提醒前，请先填写机器人地址".into());
+    }
+    // 先校验整份配置，免得地址存了、配置却没存上
+    config.validate().map_err(|problems| problems.join("；"))?;
+    if let Some(new_webhook) = &new_webhook {
+        secrets.save_wecom_webhook(new_webhook).map_err(|e| {
+            tracing::warn!("保存机器人地址失败: {}", diagnostics::error_chain(&e));
+            e.to_string()
+        })?;
+    }
+    config_store.save(config).map_err(|e| e.to_string())?;
+    Ok(webhook)
 }
 
 fn settings_from_ui(ui: &AppWindow, base: &Config) -> Config {
@@ -660,6 +804,7 @@ fn settings_from_ui(ui: &AppWindow, base: &Config) -> Config {
     if ui.get_s_toast_on() {
         config.notify.enabled.insert(0, "toast".into());
     }
+    config.notify.wecom = wecom_from_ui(ui);
     config
 }
 

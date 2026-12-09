@@ -1,10 +1,12 @@
-//! 密钥保管的 SQLite 实现：登录凭据存在 data.db 的 state 表里（键 `credentials`）。
+//! 密钥保管的 SQLite 实现：登录凭据、企业微信机器人地址存在 data.db 的 state 表里
+//! （键 `credentials`、`wecom_webhook`）。
 //!
-//! 值 = 十六进制小写（封装（JSON））。JSON 的字段和顺序、十六进制、封装方式都和旧版（rm-core 里的
+//! 机器人地址的值 = 十六进制小写（封装（地址的 UTF-8））。登录凭据的值 = 十六进制小写（封装（JSON））。JSON 的字段和顺序、十六进制、封装方式都和旧版（rm-core 里的
 //! `Credentials::seal`）一字不差：升级后不用重新登录，退回旧版也能读新版存的。
 #[cfg(windows)]
 use crate::dpapi;
 use rm_core::monitoring::{Credentials, SecretError, SecretStore};
+use rm_core::notify::WebhookUrl;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,6 +15,8 @@ use std::path::Path;
 
 /// state 表里存登录凭据的键（旧版就是它）
 const CREDENTIALS_KEY: &str = "credentials";
+/// state 表里存企业微信机器人地址的键（新版才有，旧版不读它）
+const WECOM_WEBHOOK_KEY: &str = "wecom_webhook";
 
 /// 存库前怎么封装
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,11 +101,26 @@ impl SqliteSecretStore {
         }
     }
 
-    fn set_value(&self, value: &str) -> Result<(), SecretError> {
+    /// state 表里这个键的值；没有、空串都是 None
+    fn stored_value(&self, key: &str) -> Result<Option<String>, SecretError> {
+        let value: Option<String> = self
+            .connection
+            .query_row("SELECT v FROM state WHERE k=?1", [key], |row| row.get(0))
+            .optional()
+            .map_err(storage)?;
+        Ok(value.filter(|value| !value.is_empty()))
+    }
+
+    /// 十六进制解码再解封；哪一步不成都是 None
+    fn unseal_hex(&self, value: &str) -> Option<Vec<u8>> {
+        unhex(value).and_then(|sealed| self.unseal(&sealed))
+    }
+
+    fn set_value(&self, key: &str, value: &str) -> Result<(), SecretError> {
         self.connection
             .execute(
                 "INSERT OR REPLACE INTO state(k,v) VALUES(?1,?2)",
-                params![CREDENTIALS_KEY, value],
+                params![key, value],
             )
             .map_err(storage)?;
         Ok(())
@@ -110,18 +129,11 @@ impl SqliteSecretStore {
 
 impl SecretStore for SqliteSecretStore {
     fn load_credentials(&self) -> Result<Option<Credentials>, SecretError> {
-        let value: Option<String> = self
-            .connection
-            .query_row("SELECT v FROM state WHERE k=?1", [CREDENTIALS_KEY], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(storage)?;
-        let Some(value) = value.filter(|value| !value.is_empty()) else {
+        let Some(value) = self.stored_value(CREDENTIALS_KEY)? else {
             return Ok(None);
         };
-        let stored: Option<StoredCredentials> = unhex(&value)
-            .and_then(|sealed| self.unseal(&sealed))
+        let stored: Option<StoredCredentials> = self
+            .unseal_hex(&value)
             .and_then(|json| serde_json::from_slice(&json).ok());
         let Some(stored) = stored else {
             tracing::warn!("保存的登录 cookie 解不开（换了 Windows 用户或数据损坏），需要重新登录");
@@ -136,7 +148,7 @@ impl SecretStore for SqliteSecretStore {
 
     fn save_credentials(&mut self, credentials: &Credentials) -> Result<(), SecretError> {
         if credentials.is_empty() {
-            return self.set_value("");
+            return self.set_value(CREDENTIALS_KEY, "");
         }
         let stored = StoredCredentials {
             cookies: credentials.cookies.clone(),
@@ -146,7 +158,28 @@ impl SecretStore for SqliteSecretStore {
             source: Box::new(e),
         })?;
         let sealed = self.seal(&json)?;
-        self.set_value(&hex(&sealed))
+        self.set_value(CREDENTIALS_KEY, &hex(&sealed))
+    }
+
+    fn load_wecom_webhook(&self) -> Result<Option<WebhookUrl>, SecretError> {
+        let Some(value) = self.stored_value(WECOM_WEBHOOK_KEY)? else {
+            return Ok(None);
+        };
+        let webhook: Option<WebhookUrl> = self
+            .unseal_hex(&value)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| text.parse().ok());
+        if webhook.is_none() {
+            tracing::warn!(
+                "保存的企业微信机器人地址解不开（换了 Windows 用户或数据损坏），需要重新填写"
+            );
+        }
+        Ok(webhook)
+    }
+
+    fn save_wecom_webhook(&mut self, webhook: &WebhookUrl) -> Result<(), SecretError> {
+        let sealed = self.seal(webhook.as_str().as_bytes())?;
+        self.set_value(WECOM_WEBHOOK_KEY, &hex(&sealed))
     }
 }
 
@@ -157,6 +190,7 @@ mod tests {
     #[cfg(windows)]
     use crate::dpapi;
     use rm_core::monitoring::{Credentials, ReviewStore, SecretStore};
+    use rm_core::notify::{WEBHOOK_PREFIX, WebhookUrl};
     use rusqlite::Connection;
     use std::path::PathBuf;
 
@@ -293,6 +327,63 @@ mod tests {
             secrets.save_credentials(&Credentials::default()).unwrap();
             assert_eq!(state_value(&path), "", "{sealing:?}");
             assert_eq!(secrets.load_credentials().unwrap(), None, "{sealing:?}");
+        }
+    }
+
+    fn webhook() -> WebhookUrl {
+        format!("{WEBHOOK_PREFIX}secretkey-0001").parse().unwrap()
+    }
+
+    fn webhook_state_value(path: &Path) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT v FROM state WHERE k='wecom_webhook'", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn write_webhook_state_value(path: &Path, value: &str) {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO state(k,v) VALUES('wecom_webhook',?1)",
+                [value],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn webhook_roundtrip_is_not_plaintext() {
+        for sealing in sealings() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = database(&directory);
+            let mut secrets = SqliteSecretStore::open(&path, sealing).unwrap();
+            assert_eq!(secrets.load_wecom_webhook().unwrap(), None, "{sealing:?}");
+            secrets.save_wecom_webhook(&webhook()).unwrap();
+            let reopened = SqliteSecretStore::open(&path, sealing).unwrap();
+            assert_eq!(
+                reopened.load_wecom_webhook().unwrap(),
+                Some(webhook()),
+                "{sealing:?}"
+            );
+            let stored = webhook_state_value(&path);
+            assert!(!stored.contains("qyapi"), "{sealing:?}：{stored}");
+            assert!(!stored.contains("secretkey"), "{sealing:?}：{stored}");
+        }
+    }
+
+    #[test]
+    fn unreadable_webhook_is_none() {
+        for sealing in sealings() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = database(&directory);
+            let secrets = SqliteSecretStore::open(&path, sealing).unwrap();
+            write_webhook_state_value(&path, "zz");
+            assert_eq!(secrets.load_wecom_webhook().unwrap(), None, "{sealing:?}");
+            let not_url = hex(&seal_like_old_version(sealing, b"not a url"));
+            write_webhook_state_value(&path, &not_url);
+            assert_eq!(secrets.load_wecom_webhook().unwrap(), None, "{sealing:?}");
         }
     }
 

@@ -1,12 +1,13 @@
-//! 评价存储的 SQLite 实现：评价表（去重）+ 推送发件箱（重试）+ 状态键值。
+//! 评价存储的 SQLite 实现：评价表（去重）+ 推送发件箱、系统消息发件箱（重试）+ 状态键值。
 //!
-//! 表结构和旧版（rm-core 里的 `Store`）一字不差：升级、退回旧版都能直接打开同一个 `data.db`。
+//! 旧的三张表（reviews、outbox、state）和旧版（rm-core 里的 `Store`）一字不差，`system_outbox` 是新加的表：
+//! 升级、退回旧版都能直接打开同一个 `data.db`（旧版不碰新表）。
 use chrono::{DateTime, Local, TimeZone};
 use rm_core::monitoring::{
     IngestMode, OutboxItem, OutboxState, OutboxStatus, ReviewFilter, ReviewStore, StoreError,
-    StoreId, StoredReview,
+    StoreId, StoredReview, SystemOutboxItem,
 };
-use rm_core::notify::AfterFailure;
+use rm_core::notify::{AfterFailure, Alert, AlertKind};
 use rm_core::reviews::Rules;
 use rm_core::{Platform, Review};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -61,21 +62,118 @@ impl SqliteReviewStore {
                status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
                next_at INTEGER NOT NULL, last_error TEXT,
                UNIQUE(review_key, notifier));
-             CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS system_outbox(
+               id INTEGER PRIMARY KEY AUTOINCREMENT, notifier TEXT NOT NULL, kind TEXT NOT NULL,
+               title TEXT NOT NULL, body TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+               next_at INTEGER NOT NULL, last_error TEXT);",
             )
             .map_err(backend)?;
         Ok(Self { connection })
     }
 
     /// 发件项现在的失败次数；没有这一项返回 [`StoreError::OutboxItemMissing`]
-    fn outbox_attempts(&self, id: i64) -> Result<u32, StoreError> {
+    fn outbox_attempts(&self, table: OutboxTable, id: i64) -> Result<u32, StoreError> {
         self.connection
-            .query_row("SELECT attempts FROM outbox WHERE id=?1", [id], |row| {
-                row.get(0)
-            })
+            .query_row(
+                &format!("SELECT attempts FROM {} WHERE id=?1", table.name()),
+                [id],
+                |row| row.get(0),
+            )
             .optional()
             .map_err(backend)?
             .ok_or(StoreError::OutboxItemMissing { id })
+    }
+
+    fn mark_outbox_sent(&mut self, table: OutboxTable, id: i64) -> Result<(), StoreError> {
+        let updated = self
+            .connection
+            .execute(
+                &format!(
+                    "UPDATE {} SET status='sent', attempts=attempts+1, last_error=NULL WHERE id=?1",
+                    table.name()
+                ),
+                [id],
+            )
+            .map_err(backend)?;
+        if updated == 0 {
+            return Err(StoreError::OutboxItemMissing { id });
+        }
+        Ok(())
+    }
+
+    fn mark_outbox_failed(
+        &mut self,
+        table: OutboxTable,
+        id: i64,
+        now_ms: i64,
+        error: &str,
+    ) -> Result<(), StoreError> {
+        let attempts = self.outbox_attempts(table, id)? + 1;
+        let name = table.name();
+        match AfterFailure::for_attempt(attempts, now_ms) {
+            AfterFailure::GiveUp => self.connection.execute(
+                &format!(
+                    "UPDATE {name} SET status='gave_up', attempts=?2, last_error=?3 WHERE id=?1"
+                ),
+                params![id, attempts, error],
+            ),
+            AfterFailure::RetryAt { next_at_ms } => self.connection.execute(
+                &format!("UPDATE {name} SET attempts=?2, next_at=?3, last_error=?4 WHERE id=?1"),
+                params![id, attempts, next_at_ms, error],
+            ),
+        }
+        .map_err(backend)?;
+        Ok(())
+    }
+
+    fn outbox_status_in(&self, table: OutboxTable, id: i64) -> Result<OutboxStatus, StoreError> {
+        let row = self
+            .connection
+            .query_row(
+                &format!(
+                    "SELECT status, attempts, next_at FROM {} WHERE id=?1",
+                    table.name()
+                ),
+                [id],
+                |row| {
+                    Ok(OutboxRow {
+                        status: row.get(0)?,
+                        attempts: row.get(1)?,
+                        next_at_ms: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(backend)?
+            .ok_or(StoreError::OutboxItemMissing { id })?;
+        let state: OutboxState = row.status.parse().map_err(|e| StoreError::Backend {
+            source: Box::new(e),
+        })?;
+        Ok(OutboxStatus {
+            state,
+            attempts: row.attempts,
+            next_at_ms: row.next_at_ms,
+        })
+    }
+}
+
+/// 哪个发件箱：两张表的状态列、重试列一样
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboxTable {
+    /// 新差评（旧版就有的 `outbox`）
+    Reviews,
+    /// 系统消息（新加的 `system_outbox`）
+    System,
+}
+
+impl OutboxTable {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reviews => "outbox",
+            Self::System => "system_outbox",
+        }
     }
 }
 
@@ -218,66 +316,72 @@ impl ReviewStore for SqliteReviewStore {
     }
 
     fn mark_sent(&mut self, id: i64) -> Result<(), StoreError> {
-        let updated = self
-            .connection
-            .execute(
-                "UPDATE outbox SET status='sent', attempts=attempts+1, last_error=NULL WHERE id=?1",
-                [id],
-            )
-            .map_err(backend)?;
-        if updated == 0 {
-            return Err(StoreError::OutboxItemMissing { id });
-        }
-        Ok(())
+        self.mark_outbox_sent(OutboxTable::Reviews, id)
     }
 
     fn mark_failed(&mut self, id: i64, now_ms: i64, error: &str) -> Result<(), StoreError> {
-        let attempts = self.outbox_attempts(id)? + 1;
-        match AfterFailure::for_attempt(attempts, now_ms) {
-            AfterFailure::GiveUp => self.connection.execute(
-                "UPDATE outbox SET status='gave_up', attempts=?2, last_error=?3 WHERE id=?1",
-                params![id, attempts, error],
-            ),
-            AfterFailure::RetryAt { next_at_ms } => self.connection.execute(
-                "UPDATE outbox SET attempts=?2, next_at=?3, last_error=?4 WHERE id=?1",
-                params![id, attempts, next_at_ms, error],
-            ),
-        }
-        .map_err(backend)?;
-        Ok(())
+        self.mark_outbox_failed(OutboxTable::Reviews, id, now_ms, error)
     }
 
     fn outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError> {
-        let row = self
-            .connection
-            .query_row(
-                "SELECT status, attempts, next_at FROM outbox WHERE id=?1",
-                [id],
-                |row| {
-                    Ok(OutboxRow {
-                        status: row.get(0)?,
-                        attempts: row.get(1)?,
-                        next_at_ms: row.get(2)?,
-                    })
-                },
+        self.outbox_status_in(OutboxTable::Reviews, id)
+    }
+
+    fn enqueue_system(
+        &mut self,
+        notifier: &str,
+        alert: &Alert,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        self.connection
+            .execute(
+                "INSERT INTO system_outbox(notifier, kind, title, body, next_at) VALUES(?1,?2,?3,?4,?5)",
+                params![notifier, alert.kind.as_str(), alert.title, alert.body, now_ms],
             )
-            .optional()
-            .map_err(backend)?
-            .ok_or(StoreError::OutboxItemMissing { id })?;
-        let state: OutboxState = row.status.parse().map_err(|e| StoreError::Backend {
-            source: Box::new(e),
-        })?;
-        Ok(OutboxStatus {
-            state,
-            attempts: row.attempts,
-            next_at_ms: row.next_at_ms,
-        })
+            .map_err(backend)?;
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    fn due_system_outbox(&self, now_ms: i64) -> Result<Vec<SystemOutboxItem>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, notifier, kind, title, body, attempts FROM system_outbox WHERE status='pending' AND next_at<=?1 ORDER BY id",
+        ).map_err(backend)?;
+        let rows = statement
+            .query_map([now_ms], |row| {
+                let kind: String = row.get(2)?;
+                // 不认识的类型（以后的版本写的）只影响点通知去哪，按接口异常算
+                let kind: AlertKind = kind.parse().unwrap_or(AlertKind::ApiError);
+                let title: String = row.get(3)?;
+                let body: String = row.get(4)?;
+                Ok(SystemOutboxItem {
+                    id: row.get(0)?,
+                    notifier: row.get(1)?,
+                    alert: Alert::system(kind, title, body),
+                    attempts: row.get(5)?,
+                })
+            })
+            .map_err(backend)?;
+        let items: rusqlite::Result<Vec<SystemOutboxItem>> = rows.collect();
+        items.map_err(backend)
+    }
+
+    fn mark_system_sent(&mut self, id: i64) -> Result<(), StoreError> {
+        self.mark_outbox_sent(OutboxTable::System, id)
+    }
+
+    fn mark_system_failed(&mut self, id: i64, now_ms: i64, error: &str) -> Result<(), StoreError> {
+        self.mark_outbox_failed(OutboxTable::System, id, now_ms, error)
+    }
+
+    fn system_outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError> {
+        self.outbox_status_in(OutboxTable::System, id)
     }
 
     fn gave_up_count(&self) -> Result<u32, StoreError> {
         self.connection
             .query_row(
-                "SELECT COUNT(*) FROM outbox WHERE status='gave_up'",
+                "SELECT (SELECT COUNT(*) FROM outbox WHERE status='gave_up')
+                      + (SELECT COUNT(*) FROM system_outbox WHERE status='gave_up')",
                 [],
                 |row| row.get(0),
             )
@@ -360,6 +464,7 @@ mod tests {
     use super::*;
     use chrono::{Local, TimeZone};
     use rm_core::monitoring::{IngestMode, review_store_contract};
+    use rm_core::notify::{Alert, AlertKind};
     use rm_core::{Platform, ReviewKey};
 
     #[test]
@@ -439,6 +544,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn system_outbox_keeps_alert_text() {
+        review_store_contract::system_outbox_keeps_alert_text(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn system_outbox_retries_then_gives_up() {
+        review_store_contract::system_outbox_retries_then_gives_up(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn gave_up_count_includes_system_outbox() {
+        review_store_contract::gave_up_count_includes_system_outbox(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn unknown_system_outbox_id_is_missing() {
+        review_store_contract::unknown_system_outbox_id_is_missing(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
     fn review(platform: Platform, feedback_id: i64, star: f32) -> Review {
         Review {
             key: ReviewKey {
@@ -487,6 +620,61 @@ mod tests {
         }
         let store = SqliteReviewStore::open(&path).unwrap();
         assert_eq!(store.due_outbox(NOW).unwrap().len(), 1);
+    }
+
+    /// 旧版建的库：打开时补上 system_outbox 表，旧表里的数据都还在
+    #[test]
+    fn system_outbox_is_added_to_legacy_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.db");
+        {
+            // 旧版（Task 4 之前）的建表语句，外加一条评价、一条状态
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE IF NOT EXISTS reviews(
+                       key TEXT PRIMARY KEY, platform TEXT NOT NULL, feedback_id INTEGER NOT NULL,
+                       add_time INTEGER NOT NULL, star REAL NOT NULL, content TEXT NOT NULL,
+                       replied INTEGER NOT NULL, source TEXT NOT NULL, poi_name TEXT NOT NULL,
+                       user_name TEXT NOT NULL, is_bad INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0,
+                       first_seen INTEGER NOT NULL);
+                     CREATE INDEX IF NOT EXISTS reviews_time ON reviews(add_time DESC);
+                     CREATE TABLE IF NOT EXISTS outbox(
+                       id INTEGER PRIMARY KEY AUTOINCREMENT, review_key TEXT NOT NULL, notifier TEXT NOT NULL,
+                       status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+                       next_at INTEGER NOT NULL, last_error TEXT,
+                       UNIQUE(review_key, notifier));
+                     CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                     INSERT INTO reviews(key,platform,feedback_id,add_time,star,content,replied,source,poi_name,user_name,is_bad,read,first_seen)
+                       VALUES('dp:7','dp',7,1794000000007,1.0,'难吃',0,'','店','u',1,0,1794000000007);
+                     INSERT INTO state(k,v) VALUES('initialized','1');",
+                )
+                .unwrap();
+        }
+        let mut store = SqliteReviewStore::open(&path).unwrap();
+        let tables: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='system_outbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 1, "补上了 system_outbox 表");
+        assert_eq!(
+            store.get_review("dp:7").unwrap().unwrap().content,
+            "难吃",
+            "旧评价还在"
+        );
+        assert_eq!(
+            store.get_state("initialized").unwrap().as_deref(),
+            Some("1"),
+            "旧状态还在"
+        );
+        let alert = Alert::system(AlertKind::ApiError, "t", "b");
+        let id = store.enqueue_system("toast", &alert, NOW).unwrap();
+        assert_eq!(store.due_system_outbox(NOW).unwrap()[0].id, id, "新表能用");
     }
 
     /// 旧版写下的库：门店缓存、「已提醒掉线」标记、已发送的发件项，新版照读

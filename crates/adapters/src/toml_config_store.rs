@@ -3,7 +3,7 @@
 //! 文件里的段名、字段名、取值写法都和旧版（rm-core 里 derive serde 的 `Config`）一样：
 //! 新旧版本可以互相读对方保存的文件。默认值只在核心的 `Config::default()` 写一份。
 use rm_core::Platform;
-use rm_core::config::{Config, LoadedConfig, NotifyConfig, PollConfig, RulesConfig};
+use rm_core::config::{Config, LoadedConfig, NotifyConfig, PollConfig, RulesConfig, WeComConfig};
 use rm_core::config_store::{ConfigError, ConfigStore};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -59,6 +59,17 @@ struct RulesSection {
 #[serde(default)]
 struct NotifySection {
     enabled: Vec<String>,
+    /// 旧版文件没有这一段：读成默认值（关）；旧版读新版文件时不认识这一段，忽略
+    wecom: WeComSection,
+}
+
+/// `[notify.wecom]` 段。机器人地址不在这里（经密钥保管加密存）
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct WeComSection {
+    enabled: bool,
+    mention_mobiles: Vec<String>,
+    template: String,
 }
 
 /// 文件里平台的写法：`"meituan"`、`"dianping"`
@@ -87,6 +98,11 @@ impl Default for RulesSection {
 impl Default for NotifySection {
     fn default() -> Self {
         Self::from(&NotifyConfig::default())
+    }
+}
+impl Default for WeComSection {
+    fn default() -> Self {
+        Self::from(&WeComConfig::default())
     }
 }
 
@@ -164,6 +180,7 @@ impl From<&NotifyConfig> for NotifySection {
     fn from(notify: &NotifyConfig) -> Self {
         Self {
             enabled: notify.enabled.clone(),
+            wecom: WeComSection::from(&notify.wecom),
         }
     }
 }
@@ -171,6 +188,26 @@ impl From<NotifySection> for NotifyConfig {
     fn from(notify: NotifySection) -> Self {
         Self {
             enabled: notify.enabled,
+            wecom: notify.wecom.into(),
+        }
+    }
+}
+
+impl From<&WeComConfig> for WeComSection {
+    fn from(wecom: &WeComConfig) -> Self {
+        Self {
+            enabled: wecom.enabled,
+            mention_mobiles: wecom.mention_mobiles.clone(),
+            template: wecom.template.clone(),
+        }
+    }
+}
+impl From<WeComSection> for WeComConfig {
+    fn from(wecom: WeComSection) -> Self {
+        Self {
+            enabled: wecom.enabled,
+            mention_mobiles: wecom.mention_mobiles,
+            template: wecom.template,
         }
     }
 }
@@ -253,6 +290,7 @@ impl ConfigStore for TomlConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rm_core::config::WeComConfig;
 
     #[test]
     fn corrupt_file_falls_back() {
@@ -308,6 +346,88 @@ mod tests {
             "非法配置不写盘"
         );
         assert_eq!(store.load().config.poll.interval_minutes, 3);
+    }
+
+    /// 旧版的完整配置文件（README 里那段），没有 [notify.wecom]
+    const OLD_FILE: &str = r#"[poll]
+interval_minutes = 3           # 检查间隔，1–120
+jitter_percent = 20            # 间隔随机浮动，0–50
+overlap_minutes = 120          # 每次往前多查一段，防止漏掉延迟出现的评价，0–1440
+first_run_lookback_hours = 48  # 首次运行回看多久，1–720
+max_pages = 5                  # 每个平台每轮最多翻几页（每页 20 条），1–50
+
+[rules]
+meituan_max_star = 3.5         # 美团 ≤ 这个星级算差评，0.5–5
+dianping_max_star = 3.5        # 点评同上
+platforms = ["meituan", "dianping"]
+only_unreplied = false         # 只提醒还没回复的
+alert_existing_on_first_run = false
+
+[notify]
+enabled = ["toast"]
+"#;
+
+    fn wecom_on() -> Config {
+        let mut config = Config::default();
+        config.notify.wecom = WeComConfig {
+            enabled: true,
+            mention_mobiles: vec!["13800000000".into(), "所有人".into()],
+            template: "第一行 {平台}\n第二行 {内容}".into(),
+        };
+        config
+    }
+
+    #[test]
+    fn file_without_wecom_section_disables_wecom() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, OLD_FILE).unwrap();
+        let loaded = TomlConfigStore::new(path).load();
+        assert_eq!(loaded.warning, None);
+        assert_eq!(loaded.config.notify.wecom, WeComConfig::default());
+    }
+
+    #[test]
+    fn wecom_section_roundtrips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let store = TomlConfigStore::new(path.clone());
+        let config = wecom_on();
+        store.save(&config).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[notify.wecom]"), "{text}");
+        assert_eq!(
+            store.load(),
+            LoadedConfig {
+                config,
+                warning: None
+            }
+        );
+    }
+
+    #[test]
+    fn wecom_is_never_listed_in_notify_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        TomlConfigStore::new(path.clone())
+            .save(&wecom_on())
+            .unwrap();
+        let value: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["notify"]["enabled"],
+            toml::Value::Array(vec![toml::Value::String("toast".into())])
+        );
+    }
+
+    #[test]
+    fn saved_file_has_no_webhook() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        TomlConfigStore::new(path.clone())
+            .save(&wecom_on())
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("qyapi"), "{text}");
     }
 
     #[test]

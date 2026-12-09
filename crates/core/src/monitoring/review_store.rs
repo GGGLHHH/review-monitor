@@ -1,5 +1,6 @@
-//! 评价存储端口：评价表（去重）、推送发件箱（重试）、状态键值。
+//! 评价存储端口：评价表（去重）、推送发件箱和系统消息发件箱（重试）、状态键值。
 use super::store_id::StoreId;
+use crate::notify::Alert;
 use crate::reviews::{Review, Rules};
 use chrono::{DateTime, Local};
 use std::error::Error;
@@ -46,7 +47,25 @@ pub trait ReviewStore: Send {
 
     fn outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError>;
 
-    /// 放弃发送的条数（界面上提示）
+    /// 系统消息（掉线、恢复、接口异常）给一个渠道入队：待发、0 次、现在就可以发。返回发件项 id
+    fn enqueue_system(
+        &mut self,
+        notifier: &str,
+        alert: &Alert,
+        now_ms: i64,
+    ) -> Result<i64, StoreError>;
+
+    /// 到时间该发的系统消息（按 id 升序）。提醒只存了类型、标题、正文，取回的是 [`Alert::system`]
+    fn due_system_outbox(&self, now_ms: i64) -> Result<Vec<SystemOutboxItem>, StoreError>;
+
+    fn mark_system_sent(&mut self, id: i64) -> Result<(), StoreError>;
+
+    /// 规则同 [`mark_failed`](Self::mark_failed)
+    fn mark_system_failed(&mut self, id: i64, now_ms: i64, error: &str) -> Result<(), StoreError>;
+
+    fn system_outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError>;
+
+    /// 放弃发送的条数（界面上提示）：评价发件箱和系统消息发件箱合计
     fn gave_up_count(&self) -> Result<u32, StoreError>;
 
     /// 上次取到的门店；没有、空串、读不懂都返回空
@@ -100,6 +119,15 @@ pub struct OutboxItem {
     pub id: i64,
     pub review_key: String,
     pub notifier: String,
+    pub attempts: u32,
+}
+
+/// 系统消息发件箱里的一项
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemOutboxItem {
+    pub id: i64,
+    pub notifier: String,
+    pub alert: Alert,
     pub attempts: u32,
 }
 

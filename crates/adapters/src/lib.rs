@@ -5,11 +5,13 @@ pub mod meituan;
 pub mod sqlite_review_store;
 mod sqlite_secret_store;
 mod toml_config_store;
+mod wecom_notifier;
 #[cfg(windows)]
 pub mod windows_toast_notifier;
 
 pub use sqlite_review_store::SqliteReviewStore;
 pub use sqlite_secret_store::{SecretSealing, SqliteSecretStore};
 pub use toml_config_store::TomlConfigStore;
+pub use wecom_notifier::WeComNotifier;
 #[cfg(windows)]
 pub use windows_toast_notifier::WindowsToastNotifier;

@@ -1,10 +1,10 @@
 //! 评价存储的内存实现。
 use super::review_store::{
     IngestMode, OutboxItem, OutboxState, OutboxStatus, ReviewFilter, ReviewStore, StoreError,
-    StoredReview,
+    StoredReview, SystemOutboxItem,
 };
 use super::store_id::StoreId;
-use crate::notify::AfterFailure;
+use crate::notify::{AfterFailure, Alert};
 use crate::reviews::{Review, Rules};
 use chrono::{Local, TimeZone};
 use std::cmp::Reverse;
@@ -25,6 +25,9 @@ struct Data {
     /// 按 id 递增排列
     outbox: Vec<OutboxRow>,
     last_outbox_id: i64,
+    /// 按 id 递增排列
+    system_outbox: Vec<SystemOutboxRow>,
+    last_system_outbox_id: i64,
     state: HashMap<String, String>,
     store_ids: Vec<StoreId>,
 }
@@ -33,9 +36,59 @@ struct OutboxRow {
     id: i64,
     review_key: String,
     notifier: String,
+    delivery: Delivery,
+}
+
+/// 系统消息发件箱的一行。和 SQLite 版一样只留类型、标题、正文
+struct SystemOutboxRow {
+    id: i64,
+    notifier: String,
+    alert: Alert,
+    delivery: Delivery,
+}
+
+/// 一个发件项的发送进度（两个发件箱共用）
+struct Delivery {
     state: OutboxState,
+    /// 发过几次（成功那次也算）
     attempts: u32,
     next_at_ms: i64,
+}
+
+impl Delivery {
+    fn new(now_ms: i64) -> Self {
+        Self {
+            state: OutboxState::Pending,
+            attempts: 0,
+            next_at_ms: now_ms,
+        }
+    }
+
+    fn is_due(&self, now_ms: i64) -> bool {
+        self.state == OutboxState::Pending && self.next_at_ms <= now_ms
+    }
+
+    fn sent(&mut self) {
+        self.state = OutboxState::Sent;
+        self.attempts += 1;
+    }
+
+    /// 记一次失败：按 [`AfterFailure`] 排下一次或放弃
+    fn failed(&mut self, now_ms: i64) {
+        self.attempts += 1;
+        match AfterFailure::for_attempt(self.attempts, now_ms) {
+            AfterFailure::RetryAt { next_at_ms } => self.next_at_ms = next_at_ms,
+            AfterFailure::GiveUp => self.state = OutboxState::GaveUp,
+        }
+    }
+
+    fn status(&self) -> OutboxStatus {
+        OutboxStatus {
+            state: self.state,
+            attempts: self.attempts,
+            next_at_ms: self.next_at_ms,
+        }
+    }
 }
 
 impl Data {
@@ -53,14 +106,19 @@ impl Data {
             id: self.last_outbox_id,
             review_key: review_key.to_string(),
             notifier: notifier.to_string(),
-            state: OutboxState::Pending,
-            attempts: 0,
-            next_at_ms: now_ms,
+            delivery: Delivery::new(now_ms),
         });
     }
 
     fn outbox_row(&mut self, id: i64) -> Result<&mut OutboxRow, StoreError> {
         self.outbox
+            .iter_mut()
+            .find(|row| row.id == id)
+            .ok_or(StoreError::OutboxItemMissing { id })
+    }
+
+    fn system_outbox_row(&mut self, id: i64) -> Result<&mut SystemOutboxRow, StoreError> {
+        self.system_outbox
             .iter_mut()
             .find(|row| row.id == id)
             .ok_or(StoreError::OutboxItemMissing { id })
@@ -189,12 +247,12 @@ impl ReviewStore for InMemoryReviewStore {
         let due = data
             .outbox
             .iter()
-            .filter(|row| row.state == OutboxState::Pending && row.next_at_ms <= now_ms)
+            .filter(|row| row.delivery.is_due(now_ms))
             .map(|row| OutboxItem {
                 id: row.id,
                 review_key: row.review_key.clone(),
                 notifier: row.notifier.clone(),
-                attempts: row.attempts,
+                attempts: row.delivery.attempts,
             })
             .collect();
         Ok(due)
@@ -202,42 +260,85 @@ impl ReviewStore for InMemoryReviewStore {
 
     fn mark_sent(&mut self, id: i64) -> Result<(), StoreError> {
         let mut data = self.data()?;
-        let row = data.outbox_row(id)?;
-        row.state = OutboxState::Sent;
-        row.attempts += 1;
+        data.outbox_row(id)?.delivery.sent();
         Ok(())
     }
 
     /// 失败原因只有 SQLite 版存（给人查库用），这里不留
     fn mark_failed(&mut self, id: i64, now_ms: i64, _error: &str) -> Result<(), StoreError> {
         let mut data = self.data()?;
-        let row = data.outbox_row(id)?;
-        row.attempts += 1;
-        match AfterFailure::for_attempt(row.attempts, now_ms) {
-            AfterFailure::RetryAt { next_at_ms } => row.next_at_ms = next_at_ms,
-            AfterFailure::GiveUp => row.state = OutboxState::GaveUp,
-        }
+        data.outbox_row(id)?.delivery.failed(now_ms);
         Ok(())
     }
 
     fn outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError> {
+        Ok(self.data()?.outbox_row(id)?.delivery.status())
+    }
+
+    fn enqueue_system(
+        &mut self,
+        notifier: &str,
+        alert: &Alert,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
         let mut data = self.data()?;
-        let row = data.outbox_row(id)?;
-        Ok(OutboxStatus {
-            state: row.state,
-            attempts: row.attempts,
-            next_at_ms: row.next_at_ms,
-        })
+        data.last_system_outbox_id += 1;
+        let id = data.last_system_outbox_id;
+        data.system_outbox.push(SystemOutboxRow {
+            id,
+            notifier: notifier.to_string(),
+            alert: Alert::system(alert.kind, alert.title.clone(), alert.body.clone()),
+            delivery: Delivery::new(now_ms),
+        });
+        Ok(id)
+    }
+
+    fn due_system_outbox(&self, now_ms: i64) -> Result<Vec<SystemOutboxItem>, StoreError> {
+        let data = self.data()?;
+        let due = data
+            .system_outbox
+            .iter()
+            .filter(|row| row.delivery.is_due(now_ms))
+            .map(|row| SystemOutboxItem {
+                id: row.id,
+                notifier: row.notifier.clone(),
+                alert: row.alert.clone(),
+                attempts: row.delivery.attempts,
+            })
+            .collect();
+        Ok(due)
+    }
+
+    fn mark_system_sent(&mut self, id: i64) -> Result<(), StoreError> {
+        let mut data = self.data()?;
+        data.system_outbox_row(id)?.delivery.sent();
+        Ok(())
+    }
+
+    /// 失败原因只有 SQLite 版存（给人查库用），这里不留
+    fn mark_system_failed(&mut self, id: i64, now_ms: i64, _error: &str) -> Result<(), StoreError> {
+        let mut data = self.data()?;
+        data.system_outbox_row(id)?.delivery.failed(now_ms);
+        Ok(())
+    }
+
+    fn system_outbox_status(&self, id: i64) -> Result<OutboxStatus, StoreError> {
+        Ok(self.data()?.system_outbox_row(id)?.delivery.status())
     }
 
     fn gave_up_count(&self) -> Result<u32, StoreError> {
         let data = self.data()?;
-        let gave_up = data
+        let reviews_gave_up = data
             .outbox
             .iter()
-            .filter(|row| row.state == OutboxState::GaveUp)
+            .filter(|row| row.delivery.state == OutboxState::GaveUp)
             .count();
-        Ok(count(gave_up))
+        let system_gave_up = data
+            .system_outbox
+            .iter()
+            .filter(|row| row.delivery.state == OutboxState::GaveUp)
+            .count();
+        Ok(count(reviews_gave_up + system_gave_up))
     }
 
     fn cached_store_ids(&self) -> Result<Vec<StoreId>, StoreError> {
@@ -325,6 +426,32 @@ mod tests {
     #[test]
     fn cached_store_ids_roundtrip() {
         review_store_contract::cached_store_ids_roundtrip(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn system_outbox_keeps_alert_text() {
+        review_store_contract::system_outbox_keeps_alert_text(&mut InMemoryReviewStore::default());
+    }
+
+    #[test]
+    fn system_outbox_retries_then_gives_up() {
+        review_store_contract::system_outbox_retries_then_gives_up(
+            &mut InMemoryReviewStore::default(),
+        );
+    }
+
+    #[test]
+    fn gave_up_count_includes_system_outbox() {
+        review_store_contract::gave_up_count_includes_system_outbox(
+            &mut InMemoryReviewStore::default(),
+        );
+    }
+
+    #[test]
+    fn unknown_system_outbox_id_is_missing() {
+        review_store_contract::unknown_system_outbox_id_is_missing(
+            &mut InMemoryReviewStore::default(),
+        );
     }
 
     #[test]

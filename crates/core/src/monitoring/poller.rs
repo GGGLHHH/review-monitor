@@ -518,7 +518,7 @@ impl Poller {
                     return;
                 }
                 self.status.login = Login::In;
-                self.settle_login_lost();
+                self.settle_login_lost(now_ms);
                 // 登录还在：刚才那个错就是接口本身的问题
                 let pending = match &mut self.state {
                     State::Running(cycle) => cycle.verify.take(),
@@ -564,7 +564,7 @@ impl Poller {
                 };
                 // 拿到了正常数据，登录当然还在（掉线后恢复的「已恢复」也在这里补发）
                 self.status.login = Login::In;
-                self.settle_login_lost();
+                self.settle_login_lost(now_ms);
                 let rules = self.config.rules();
                 let ids = self.dispatcher.ids();
                 let State::Running(cycle) = &mut self.state else {
@@ -641,11 +641,12 @@ impl Poller {
             let last_alert_ms = state_number(self.store.as_ref(), &key).unwrap_or(0);
             if now_ms - last_alert_ms >= API_ALERT_DEDUPE_MS {
                 let _ = self.store.set_state(&key, &now_ms.to_string());
-                self.dispatcher.system(&Alert::system(
+                let alert = Alert::system(
                     AlertKind::ApiError,
                     "差评监控：检查连续失败",
                     format!("{detail}。接口可能有变化，请打开程序看看。"),
-                ));
+                );
+                self.dispatcher.system(self.store.as_mut(), &alert, now_ms);
             }
         }
         self.schedule_next(
@@ -697,18 +698,19 @@ impl Poller {
         if previous_login != Login::Out && !notified && ever_checked && !self.credentials.is_empty()
         {
             let _ = self.store.set_state(LOGIN_LOST_KEY, &now_ms.to_string());
-            self.dispatcher.system(&Alert::system(
+            let alert = Alert::system(
                 AlertKind::LoginLost,
                 "差评监控：需要重新登录",
                 "后台登录已失效，监控已暂停。请打开程序登录。",
-            ));
+            );
+            self.dispatcher.system(self.store.as_mut(), &alert, now_ms);
         }
     }
 
-    fn login_restored(&mut self, now: Instant, _now_ms: i64) {
+    fn login_restored(&mut self, now: Instant, now_ms: i64) {
         self.status.login = Login::In;
         self.attention = false;
-        self.settle_login_lost();
+        self.settle_login_lost(now_ms);
         // 立刻检查；窗口从上次成功时间开始，补上掉线期间
         self.schedule_next(now, Duration::from_secs(2));
         self.status.message = "已登录，马上检查…".into();
@@ -716,7 +718,7 @@ impl Poller {
 
     /// 确认已登录：清掉「已提醒掉线」的标记，下次掉线才会再提醒。
     /// 只有发过「需要重新登录」才发「已恢复」，两条成对出现——包括掉线后程序被杀、重启时已经登录好了的情况。
-    fn settle_login_lost(&mut self) {
+    fn settle_login_lost(&mut self, now_ms: i64) {
         let marker = self
             .store
             .get_state(LOGIN_LOST_KEY)
@@ -729,11 +731,12 @@ impl Poller {
         let manual = marker == MANUAL_LOGOUT;
         let _ = self.store.set_state(LOGIN_LOST_KEY, "");
         if !manual && self.store.get_state("initialized").ok().flatten().is_some() {
-            self.dispatcher.system(&Alert::system(
+            let alert = Alert::system(
                 AlertKind::LoginRestored,
                 "差评监控：已恢复",
                 "登录成功，监控已恢复，正在补查掉线期间的评价。",
-            ));
+            );
+            self.dispatcher.system(self.store.as_mut(), &alert, now_ms);
         }
     }
 

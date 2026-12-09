@@ -1,5 +1,5 @@
 import { Theme, Card, Stepper, Toggle, PillButton } from "widgets.slint";
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, LineEdit, TextEdit } from "std-widgets.slint";
 
 component Row inherits Rectangle {
     in property <string> label;
@@ -14,6 +14,16 @@ component Row inherits Rectangle {
         }
         HorizontalLayout { alignment: end; VerticalLayout { alignment: center; @children } }
     }
+}
+
+// 标题、说明在上，输入框在下（占满一行）
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 10px; spacing: 6px;
+    Text { text: root.label; color: Theme.text; font-size: 14px; }
+    if root.hint != "": Text { text: root.hint; color: Theme.faint; font-size: 12px; wrap: word-wrap; }
+    @children
 }
 
 component Section inherits VerticalLayout {
@@ -36,10 +46,22 @@ export component SettingsPage inherits Rectangle {
     in-out property <bool> only-unreplied: false;
     in-out property <bool> alert-existing: false;
     in-out property <bool> toast-on: true;
+    in-out property <bool> wecom-on: false;
+    // 新粘贴的机器人地址；空 = 沿用已保存的
+    in-out property <string> wecom-webhook;
+    // 「已设置（…1234）」/「未设置」，当输入框的占位文字
+    in property <string> wecom-webhook-hint;
+    // 要 @ 的手机号，一行一个
+    in-out property <string> wecom-mobiles;
+    in-out property <string> wecom-template;
+    in property <string> wecom-test-message;
+    in property <bool> wecom-test-ok: true;
+    in property <bool> wecom-testing: false;
     in property <string> message;
     in property <bool> message-ok: true;
     callback save();
     callback reset();
+    callback wecom-test();
 
     ScrollView {
         VerticalLayout {
@@ -90,7 +112,37 @@ export component SettingsPage inherits Rectangle {
 
             Section {
                 title: "推送渠道";
-                Row { label: "Windows 系统通知"; hint: "以后可扩展：手机通知、短信、企业微信…"; Toggle { checked <=> root.toast-on; } }
+                Row { label: "Windows 系统通知"; hint: "电脑右下角弹窗"; Toggle { checked <=> root.toast-on; } }
+            }
+
+            Section {
+                title: "企业微信群";
+                Row { label: "企业微信群提醒"; hint: "新差评发到群里并 @ 下面的人；掉线、恢复、接口连续失败也发到群里（不 @ 人）";
+                      Toggle { checked <=> root.wecom-on; } }
+                Field {
+                    label: "机器人地址";
+                    hint: "群设置 → 群机器人 → 复制 Webhook 地址。保存后只显示末 4 位，要改就整段重新粘贴";
+                    LineEdit { text <=> root.wecom-webhook; placeholder-text: root.wecom-webhook-hint; }
+                }
+                Field {
+                    label: "要 @ 的人";
+                    hint: "一行一个手机号；填「所有人」就 @ 全群";
+                    TextEdit { text <=> root.wecom-mobiles; height: 72px; }
+                }
+                Field {
+                    label: "消息模板";
+                    TextEdit { text <=> root.wecom-template; height: 110px; }
+                    Text { text: "可用占位符：{平台} {星级} {时间} {内容} {门店}"; color: Theme.faint; font-size: 12px; }
+                }
+                HorizontalLayout {
+                    padding-left: 18px; padding-right: 18px; padding-top: 6px; padding-bottom: 14px; spacing: 12px;
+                    PillButton { text: "发一条测试消息"; enabled: !root.wecom-testing; clicked => { root.wecom-test(); } }
+                    Text {
+                        horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; font-size: 13px;
+                        text: root.wecom-test-message;
+                        color: root.wecom-test-ok ? Theme.good : Theme.bad;
+                    }
+                }
             }
         }
     }

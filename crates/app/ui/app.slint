@@ -92,6 +92,14 @@ export component AppWindow inherits Window {
     in-out property <bool> s-only-unreplied <=> settings.only-unreplied;
     in-out property <bool> s-alert-existing <=> settings.alert-existing;
     in-out property <bool> s-toast-on <=> settings.toast-on;
+    in-out property <bool> s-wecom-on <=> settings.wecom-on;
+    in-out property <string> s-wecom-webhook <=> settings.wecom-webhook;
+    in property <string> s-wecom-webhook-hint <=> settings.wecom-webhook-hint;
+    in-out property <string> s-wecom-mobiles <=> settings.wecom-mobiles;
+    in-out property <string> s-wecom-template <=> settings.wecom-template;
+    in property <string> wecom-test-message <=> settings.wecom-test-message;
+    in property <bool> wecom-test-ok <=> settings.wecom-test-ok;
+    in property <bool> wecom-testing <=> settings.wecom-testing;
     in property <string> settings-msg <=> settings.message;
     in property <bool> settings-ok <=> settings.message-ok;
 
@@ -104,6 +112,7 @@ export component AppWindow inherits Window {
     callback filter-changed(bool);
     callback save-settings();
     callback reset-settings();
+    callback test-wecom();
     callback reload-backend();
 
     HorizontalLayout {
@@ -204,6 +213,7 @@ export component AppWindow inherits Window {
                     visible: root.tab == 2;
                     save => { root.save-settings(); }
                     reset => { root.reset-settings(); }
+                    wecom-test => { root.test-wecom(); }
                 }
             }
         }

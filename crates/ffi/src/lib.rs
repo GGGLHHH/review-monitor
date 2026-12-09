@@ -47,19 +47,10 @@ pub struct AlertInfo {
     pub review_key: String,
 }
 
-fn kind_name(kind: AlertKind) -> &'static str {
-    match kind {
-        AlertKind::NewBadReview => "new_bad_review",
-        AlertKind::LoginLost => "login_lost",
-        AlertKind::LoginRestored => "login_restored",
-        AlertKind::ApiError => "api_error",
-    }
-}
-
 impl From<&Alert> for AlertInfo {
     fn from(alert: &Alert) -> Self {
         Self {
-            kind: kind_name(alert.kind).into(),
+            kind: alert.kind.as_str().into(),
             title: alert.title.clone(),
             body: alert.body.clone(),
             launch_uri: Activation::from(alert).uri(),

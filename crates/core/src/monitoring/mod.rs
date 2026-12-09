@@ -25,7 +25,7 @@ pub use review_source::{
 };
 pub use review_store::{
     IngestMode, OutboxItem, OutboxState, OutboxStatus, ReviewFilter, ReviewStore, StoreError,
-    StoredReview, UnknownOutboxState,
+    StoredReview, SystemOutboxItem, UnknownOutboxState,
 };
 pub use secret_store::{SecretError, SecretStore};
 pub use store_id::StoreId;

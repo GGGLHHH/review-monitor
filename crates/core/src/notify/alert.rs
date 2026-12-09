@@ -1,6 +1,7 @@
 //! 一条要推送的提醒：新差评，或掉线 / 恢复 / 接口异常这类系统消息。
 use crate::reviews::{Platform, Review, fmt_star};
 use chrono::{DateTime, Local};
+use std::str::FromStr;
 
 /// 正文里评价内容最多显示几个字
 const BODY_CHARS: usize = 80;
@@ -13,6 +14,42 @@ pub enum AlertKind {
     ApiError,
 }
 
+impl AlertKind {
+    /// 存库、传给安卓用的名字
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NewBadReview => "new_bad_review",
+            Self::LoginLost => "login_lost",
+            Self::LoginRestored => "login_restored",
+            Self::ApiError => "api_error",
+        }
+    }
+}
+
+impl FromStr for AlertKind {
+    type Err = UnknownAlertKind;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "new_bad_review" => Ok(Self::NewBadReview),
+            "login_lost" => Ok(Self::LoginLost),
+            "login_restored" => Ok(Self::LoginRestored),
+            "api_error" => Ok(Self::ApiError),
+            other => Err(UnknownAlertKind {
+                text: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// 不是 [`AlertKind::as_str`] 给出的名字之一
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("不认识的提醒类型 {text:?}")]
+pub struct UnknownAlertKind {
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Alert {
     pub kind: AlertKind,
@@ -22,6 +59,10 @@ pub struct Alert {
     pub title: String,
     pub body: String,
     pub review_key: Option<String>,
+    /// 评价内容全文（不截断，企业微信模板的 `{内容}` 用）；系统消息没有
+    pub content: Option<String>,
+    /// 门店名；系统消息、评价里没带门店名时没有
+    pub store_name: Option<String>,
 }
 
 impl Alert {
@@ -34,6 +75,24 @@ impl Alert {
             title: title.into(),
             body: body.into(),
             review_key: None,
+            content: None,
+            store_name: None,
+        }
+    }
+
+    /// 设置页「发一条测试消息」：按新差评的样子渲染，让人在群里看到模板效果
+    #[must_use]
+    pub fn test_message(now: DateTime<Local>) -> Alert {
+        Self {
+            kind: AlertKind::NewBadReview,
+            platform: Some(Platform::Meituan),
+            star: Some(1.0),
+            time: Some(now),
+            title: "差评监控：测试消息".into(),
+            body: "这是一条测试消息".into(),
+            review_key: None,
+            content: Some("这是一条测试消息，看到它说明企业微信群提醒已接通。".into()),
+            store_name: Some("测试门店".into()),
         }
     }
 
@@ -60,6 +119,8 @@ impl Alert {
             ),
             body: format!("{}  {}", review.add_time.format("%m-%d %H:%M"), text),
             review_key: Some(review.key.clone()),
+            content: Some(review.content.clone()),
+            store_name: (!review.poi_name.is_empty()).then(|| review.poi_name.clone()),
         }
     }
 }
@@ -101,6 +162,38 @@ mod tests {
         );
         let long = "字".repeat(100);
         assert!(Alert::from_review(&review(&long, 1.0)).body.ends_with('…'));
+    }
+
+    #[test]
+    fn kind_names_roundtrip() {
+        for kind in [
+            AlertKind::NewBadReview,
+            AlertKind::LoginLost,
+            AlertKind::LoginRestored,
+            AlertKind::ApiError,
+        ] {
+            let parsed: AlertKind = kind.as_str().parse().unwrap();
+            assert_eq!(parsed, kind);
+        }
+        assert_eq!(AlertKind::NewBadReview.as_str(), "new_bad_review");
+        let unknown: Result<AlertKind, _> = "x".parse();
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn from_review_keeps_full_content() {
+        let long = "字".repeat(100);
+        let mut source = review(&long, 1.0);
+        let alert = Alert::from_review(&source);
+        assert_eq!(alert.content.as_deref(), Some(long.as_str()));
+        assert_eq!(alert.store_name, None, "门店名为空就是没有");
+        source.poi_name = "江边店".into();
+        assert_eq!(
+            Alert::from_review(&source).store_name.as_deref(),
+            Some("江边店")
+        );
+        let system = Alert::system(AlertKind::LoginLost, "t", "b");
+        assert_eq!((system.content, system.store_name), (None, None));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! 配置：各段的字段、默认值、校验。存在哪、什么格式由 [`ConfigStore`](crate::config_store::ConfigStore) 的实现决定。
+use crate::notify::{DEFAULT_TEMPLATE, MessageTemplate};
 use crate::reviews::{Platform, Rules};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -31,9 +32,24 @@ pub struct RulesConfig {
 /// config.toml 的 `[notify]` 段
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotifyConfig {
-    /// 启用的推送渠道 id，例如 ["toast"]
+    /// 启用的推送渠道 id，例如 ["toast"]。企业微信不写在这里（见 [`WeComConfig::enabled`]）
     pub enabled: Vec<String>,
+    pub wecom: WeComConfig,
 }
+
+/// config.toml 的 [notify.wecom] 段。机器人地址不在这里（经 SecretStore 加密存）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeComConfig {
+    /// 开关只写在这一段、不进 `notify.enabled`：旧版不认识 `wecom` 这个渠道名，会把整份配置判坏，退回旧版时设置就丢了
+    pub enabled: bool,
+    /// 要 @ 的人的手机号；[`MENTION_ALL`] 表示 @ 所有人
+    pub mention_mobiles: Vec<String>,
+    /// 消息模板原文，用 [`MessageTemplate`] 解析
+    pub template: String,
+}
+
+/// `mention_mobiles` 里的这个值表示 @ 所有人
+pub const MENTION_ALL: &str = "所有人";
 
 /// [`ConfigStore::load`](crate::config_store::ConfigStore::load) 的结果：用上的配置，以及要给用户看的警告（文件损坏回退了默认值时才有）
 #[derive(Debug, Clone, PartialEq)]
@@ -68,11 +84,46 @@ impl Default for NotifyConfig {
     fn default() -> Self {
         Self {
             enabled: vec!["toast".into()],
+            wecom: WeComConfig::default(),
+        }
+    }
+}
+impl Default for WeComConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mention_mobiles: vec![],
+            template: DEFAULT_TEMPLATE.to_string(),
         }
     }
 }
 
-/// 已知的推送渠道 id（新增渠道时在这里登记）
+impl WeComConfig {
+    /// 不论开没开都校验：手机号是 11 位数字或「所有人」，模板能用
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors: Vec<String> = self
+            .mention_mobiles
+            .iter()
+            .filter(|mobile| !is_mention_target(mobile))
+            .map(|mobile| format!("要 @ 的手机号「{mobile}」不对：应为 11 位数字，或填「所有人」"))
+            .collect();
+        let template: Result<MessageTemplate, _> = self.template.parse();
+        if let Err(e) = template {
+            errors.push(e.to_string());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+fn is_mention_target(mobile: &str) -> bool {
+    mobile == MENTION_ALL || (mobile.len() == 11 && mobile.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `notify.enabled` 里能写的推送渠道 id（企业微信不在这里，见 [`WeComConfig::enabled`]）
 pub const KNOWN_NOTIFIERS: &[&str] = &["toast"];
 
 impl Config {
@@ -109,6 +160,9 @@ impl Config {
             if !KNOWN_NOTIFIERS.contains(&notifier.as_str()) {
                 errors.push(format!("未知的推送渠道：{notifier}"));
             }
+        }
+        if let Err(wecom_errors) = self.notify.wecom.validate() {
+            errors.extend(wecom_errors);
         }
         if errors.is_empty() {
             Ok(())
@@ -161,6 +215,37 @@ mod tests {
         assert!(!config.rules.only_unreplied && !config.rules.alert_existing_on_first_run);
         assert_eq!(config.notify.enabled, vec!["toast".to_string()]);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn wecom_defaults() {
+        let wecom = WeComConfig::default();
+        assert!(!wecom.enabled);
+        assert!(wecom.mention_mobiles.is_empty());
+        assert_eq!(wecom.template, DEFAULT_TEMPLATE);
+        assert!(wecom.validate().is_ok());
+        assert_eq!(Config::default().notify.wecom, wecom);
+    }
+
+    #[test]
+    fn wecom_validation() {
+        let mut wecom = WeComConfig {
+            mention_mobiles: vec!["13800000000".into(), MENTION_ALL.into()],
+            ..WeComConfig::default()
+        };
+        assert!(wecom.validate().is_ok());
+        for bad in ["1380000000", "1380000000a", "１３８００００００００"] {
+            wecom.mention_mobiles = vec![bad.into()];
+            let errors = wecom.validate().unwrap_err();
+            assert_eq!(errors.len(), 1, "{bad}");
+            assert!(errors[0].contains(bad), "{errors:?}");
+        }
+        wecom.mention_mobiles = vec![];
+        wecom.template = String::new();
+        assert_eq!(wecom.validate().unwrap_err(), ["消息模板不能为空"]);
+        let mut config = Config::default();
+        config.notify.wecom = wecom;
+        assert!(config.validate().is_err(), "Config 的校验带上企业微信那段");
     }
 
     #[test]

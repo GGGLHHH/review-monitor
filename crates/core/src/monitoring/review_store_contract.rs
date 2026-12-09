@@ -4,6 +4,7 @@
 //! 每个函数收一个刚打开的空库。
 use super::review_store::{IngestMode, OutboxState, ReviewFilter, ReviewStore, StoreError};
 use super::store_id::StoreId;
+use crate::notify::{Alert, AlertKind};
 use crate::reviews::{Platform, Review, ReviewKey, Rules};
 use chrono::{Local, TimeZone};
 
@@ -372,5 +373,164 @@ pub fn cached_store_ids_roundtrip(store: &mut dyn ReviewStore) {
     assert!(
         store.cached_store_ids().expect("读门店").is_empty(),
         "写空切片就清掉"
+    );
+}
+
+fn login_lost() -> Alert {
+    Alert::system(
+        AlertKind::LoginLost,
+        "差评监控：需要重新登录",
+        "后台登录已失效，监控已暂停。请打开程序登录。",
+    )
+}
+
+/// 系统消息入队后原样取回：渠道、类型、标题、正文都不变。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn system_outbox_keeps_alert_text(store: &mut dyn ReviewStore) {
+    let alert = login_lost();
+    let id = store
+        .enqueue_system("wecom", &alert, NOW)
+        .expect("系统消息入队");
+    assert!(
+        store
+            .due_system_outbox(NOW - 1)
+            .expect("取系统发件箱")
+            .is_empty(),
+        "入队时间之前不取"
+    );
+    let due = store.due_system_outbox(NOW).expect("取系统发件箱");
+    assert_eq!(due.len(), 1, "入队一条取回一条");
+    let item = due.first().expect("有一条");
+    assert_eq!(item.id, id, "id 和入队时给的一样");
+    assert_eq!(item.notifier, "wecom", "渠道不变");
+    assert_eq!(item.attempts, 0, "还没发过");
+    assert_eq!(item.alert.kind, alert.kind, "类型不变");
+    assert_eq!(item.alert.title, alert.title, "标题不变");
+    assert_eq!(item.alert.body, alert.body, "正文不变");
+    store.mark_system_sent(id).expect("标已发");
+    assert!(
+        store
+            .due_system_outbox(i64::MAX)
+            .expect("取系统发件箱")
+            .is_empty(),
+        "发掉的不再取"
+    );
+    assert_eq!(
+        store.system_outbox_status(id).expect("查状态").state,
+        OutboxState::Sent,
+        "标成已发"
+    );
+}
+
+/// 系统消息发送失败也按 1 / 5 / 15 / 15 分钟重试，第 5 次失败放弃。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn system_outbox_retries_then_gives_up(store: &mut dyn ReviewStore) {
+    let id = store
+        .enqueue_system("toast", &login_lost(), NOW)
+        .expect("系统消息入队");
+    let mut time = NOW;
+    for (attempts, wait) in (1u32..).zip([1i64, 5, 15, 15]) {
+        store.mark_system_failed(id, time, "boom").expect("记失败");
+        let status = store.system_outbox_status(id).expect("查状态");
+        assert_eq!(
+            (status.state, status.attempts),
+            (OutboxState::Pending, attempts),
+            "第 {attempts} 次失败后还在等重试"
+        );
+        assert_eq!(
+            status.next_at_ms,
+            time + wait * 60_000,
+            "第 {attempts} 次失败后等 {wait} 分钟"
+        );
+        assert!(
+            store
+                .due_system_outbox(status.next_at_ms - 1)
+                .expect("取系统发件箱")
+                .is_empty(),
+            "未到时间不取"
+        );
+        time = status.next_at_ms;
+    }
+    store.mark_system_failed(id, time, "boom").expect("记失败");
+    assert_eq!(
+        store.system_outbox_status(id).expect("查状态").state,
+        OutboxState::GaveUp,
+        "第 5 次失败放弃"
+    );
+    assert!(
+        store
+            .due_system_outbox(i64::MAX)
+            .expect("取系统发件箱")
+            .is_empty(),
+        "放弃的不再取"
+    );
+    assert_eq!(store.gave_up_count().expect("计数"), 1, "放弃了一条");
+}
+
+/// 放弃的条数 = 评价发件箱 + 系统发件箱。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn gave_up_count_includes_system_outbox(store: &mut dyn ReviewStore) {
+    store
+        .ingest(
+            &[review(Platform::Meituan, 1, 1.0)],
+            &rules(),
+            &["toast"],
+            IngestMode::Alert,
+            NOW,
+        )
+        .expect("入库");
+    let review_item = store
+        .due_outbox(NOW)
+        .expect("取发件箱")
+        .first()
+        .expect("有一条发件项")
+        .id;
+    let system_item = store
+        .enqueue_system("toast", &login_lost(), NOW)
+        .expect("系统消息入队");
+    for _ in 0..5 {
+        store.mark_failed(review_item, NOW, "boom").expect("记失败");
+        store
+            .mark_system_failed(system_item, NOW, "boom")
+            .expect("记失败");
+    }
+    assert_eq!(store.gave_up_count().expect("计数"), 2, "两边各放弃一条");
+}
+
+/// 不存在的系统发件项：查状态、记失败、标已发都报 [`StoreError::OutboxItemMissing`]。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn unknown_system_outbox_id_is_missing(store: &mut dyn ReviewStore) {
+    assert!(
+        matches!(
+            store.system_outbox_status(999),
+            Err(StoreError::OutboxItemMissing { id: 999 })
+        ),
+        "查不存在的系统发件项"
+    );
+    assert!(
+        matches!(
+            store.mark_system_failed(999, NOW, "boom"),
+            Err(StoreError::OutboxItemMissing { id: 999 })
+        ),
+        "给不存在的系统发件项记失败"
+    );
+    assert!(
+        matches!(
+            store.mark_system_sent(999),
+            Err(StoreError::OutboxItemMissing { id: 999 })
+        ),
+        "把不存在的系统发件项标已发"
     );
 }

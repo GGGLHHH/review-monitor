@@ -1,13 +1,21 @@
-//! 推送：提醒内容、渠道端口、发件箱分发。
+//! 推送：提醒内容、渠道端口、发件箱分发、企业微信的消息模板与机器人地址。
 //!
-//! 新增渠道 = 在 rm-adapters 里新写一个 `impl Notifier`，在 [`KNOWN_NOTIFIERS`](crate::config::KNOWN_NOTIFIERS)
-//! 和组合根的渠道工厂（app 的 `channels::build_dispatcher`）里登记。
+//! 新增渠道 = 在 rm-adapters 里新写一个 `impl Notifier`，在组合根的渠道工厂（app 的
+//! `channels::build_dispatcher`）里登记；渠道名要写进 `notify.enabled` 的，再登记到
+//! [`KNOWN_NOTIFIERS`](crate::config::KNOWN_NOTIFIERS)。
 mod after_failure;
 mod alert;
 mod dispatcher;
+mod message_template;
 mod notifier;
+mod webhook_url;
 
 pub use after_failure::{AfterFailure, MAX_ATTEMPTS};
-pub use alert::{Alert, AlertKind};
+pub use alert::{Alert, AlertKind, UnknownAlertKind};
 pub use dispatcher::{Dispatcher, FlushReport};
+pub use message_template::{
+    DEFAULT_TEMPLATE, InvalidTemplate, MessageTemplate, PLACEHOLDERS, TEMPLATE_MAX_BYTES,
+    WECOM_TEXT_MAX_BYTES,
+};
 pub use notifier::{Notifier, NotifyError};
+pub use webhook_url::{InvalidWebhookUrl, WEBHOOK_PREFIX, WebhookUrl};
