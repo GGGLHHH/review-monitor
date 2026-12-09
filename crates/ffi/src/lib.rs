@@ -5,15 +5,16 @@
 //! 登录完把 cookie 交给 [`Engine::set_credentials`]，然后就可以把 WebView 销毁。
 //! 主线程上定时调 `tick()` 驱动轮询。业务逻辑全部在 rm-core 里。
 use chrono::Local;
-use rm_adapters::SqliteReviewStore;
 use rm_adapters::meituan::{self, MeituanClient};
+use rm_adapters::{SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore};
 use rm_core::activation::Activation;
 use rm_core::browsing::{self, Feedback, FeedbackQuery, MerchantConsole, ReplyContent, ReplyError};
 use rm_core::config::{Config, LoadedConfig};
+use rm_core::config_store::ConfigStore;
 use rm_core::monitoring::{CookieUpdate, Login, Poller, SourceError};
-use rm_core::notify::{Alert, AlertKind, Dispatcher, Notifier};
+use rm_core::notify::{Alert, AlertKind, Dispatcher, Notifier, NotifyError};
 use rm_core::reviews::fmt_star;
-use rm_core::{Platform, ReviewKey};
+use rm_core::{Platform, ReviewKey, diagnostics};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -73,12 +74,14 @@ impl Notifier for HostNotifier {
     fn id(&self) -> &'static str {
         "toast"
     }
-    fn send(&self, alert: &Alert) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.0.notify(alert.into()),
-            "系统通知没有发出（可能没有通知权限）"
-        );
-        Ok(())
+    fn send(&self, alert: &Alert) -> Result<(), NotifyError> {
+        if self.0.notify(alert.into()) {
+            Ok(())
+        } else {
+            Err(NotifyError::Rejected {
+                reason: "系统通知没有发出（可能没有通知权限）".into(),
+            })
+        }
     }
 }
 
@@ -394,29 +397,32 @@ struct Inner {
     poller: Poller,
     source: MeituanClient,
     host: Arc<dyn Host>,
-    config_path: PathBuf,
+    config_store: TomlConfigStore,
     config_warning: Option<String>,
 }
 
 impl Inner {
     /// 从数据目录读配置、打开数据库。要紧的状态都在磁盘上，内存里的随时可以丢掉重建
     fn open(directory: &Path, host: Arc<dyn Host>) -> anyhow::Result<Self> {
-        let config_path = directory.join("config.toml");
+        let config_store = TomlConfigStore::new(directory.join("config.toml"));
         let LoadedConfig {
             config,
             warning: config_warning,
-        } = Config::load_or_default(&config_path);
+        } = config_store.load();
         if let Some(warning) = &config_warning {
             tracing::warn!("{warning}");
         }
-        let store = Box::new(SqliteReviewStore::open(&directory.join("data.db"))?);
+        let database = directory.join("data.db");
+        let store = Box::new(SqliteReviewStore::open(&database)?);
+        // 和评价存储共用 data.db，在它建好库文件之后再开。安卓的数据目录是应用私有的，不另外加密（和旧版一样）
+        let secrets = Box::new(SqliteSecretStore::open(&database, SecretSealing::Plain)?);
         let dispatcher = build_dispatcher(&config, &host);
-        let poller = Poller::new(config, store, dispatcher, mono_now());
+        let poller = Poller::new(config, store, secrets, dispatcher, mono_now());
         Ok(Self {
             poller,
             source: MeituanClient::default(),
             host,
-            config_path,
+            config_store,
             config_warning,
         })
     }
@@ -713,7 +719,7 @@ impl Engine {
     pub fn mark_read(&self, key: String) {
         let mut inner = self.lock();
         if let Err(e) = inner.poller.store.mark_read(&key) {
-            tracing::warn!("标为已读失败 {key}: {e:#}");
+            tracing::warn!("标为已读失败 {key}: {}", diagnostics::error_chain(&e));
         }
         inner.poller.list_dirty = true;
     }
@@ -736,7 +742,7 @@ impl Engine {
     pub fn save_settings(&self, settings: Settings) -> String {
         let mut inner = self.lock();
         let config = apply_settings(inner.poller.config(), &settings);
-        match config.save(&inner.config_path) {
+        match inner.config_store.save(&config) {
             Ok(()) => {
                 let dispatcher = build_dispatcher(&config, &inner.host);
                 inner.poller.set_config(config, dispatcher, mono_now());
@@ -744,7 +750,7 @@ impl Engine {
                 tracing::info!("设置已保存");
                 String::new()
             }
-            Err(e) => format!("{e:#}"),
+            Err(e) => e.to_string(),
         }
     }
 

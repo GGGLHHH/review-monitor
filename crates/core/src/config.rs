@@ -1,12 +1,7 @@
-//! 配置文件 config.toml：默认值、校验、损坏回退、原子保存。
+//! 配置：各段的字段、默认值、校验。存在哪、什么格式由 [`ConfigStore`](crate::config_store::ConfigStore) 的实现决定。
 use crate::reviews::{Platform, Rules};
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
     pub poll: PollConfig,
     pub rules: RulesConfig,
@@ -14,8 +9,7 @@ pub struct Config {
 }
 
 /// config.toml 的 `[poll]` 段
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PollConfig {
     pub interval_minutes: u32,
     pub jitter_percent: u32,
@@ -25,8 +19,7 @@ pub struct PollConfig {
 }
 
 /// config.toml 的 `[rules]` 段
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RulesConfig {
     pub meituan_max_star: f32,
     pub dianping_max_star: f32,
@@ -36,14 +29,13 @@ pub struct RulesConfig {
 }
 
 /// config.toml 的 `[notify]` 段
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NotifyConfig {
     /// 启用的推送渠道 id，例如 ["toast"]
     pub enabled: Vec<String>,
 }
 
-/// [`Config::load_or_default`] 的结果：用上的配置，以及要给用户看的警告（文件损坏回退了默认值时才有）
+/// [`ConfigStore::load`](crate::config_store::ConfigStore::load) 的结果：用上的配置，以及要给用户看的警告（文件损坏回退了默认值时才有）
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedConfig {
     pub config: Config,
@@ -134,55 +126,6 @@ impl Config {
             only_unreplied: self.rules.only_unreplied,
         }
     }
-
-    /// 读配置；文件不存在 → 默认值；损坏或不合法 → 默认值 + 警告，并把原文件备份为 `.bad`
-    #[must_use]
-    pub fn load_or_default(path: &Path) -> LoadedConfig {
-        let Ok(text) = fs::read_to_string(path) else {
-            return LoadedConfig {
-                config: Config::default(),
-                warning: None,
-            };
-        };
-        let parsed: Result<Config, _> = toml::from_str(&text);
-        let checked =
-            parsed
-                .map_err(|e| e.to_string())
-                .and_then(|config| match config.validate() {
-                    Ok(()) => Ok(config),
-                    Err(errors) => Err(errors.join("；")),
-                });
-        match checked {
-            Ok(config) => LoadedConfig {
-                config,
-                warning: None,
-            },
-            Err(why) => {
-                let backup = path.with_extension("toml.bad");
-                let _ = fs::copy(path, &backup);
-                LoadedConfig {
-                    config: Config::default(),
-                    warning: Some(format!(
-                        "配置文件有误，已改用默认配置（原文件备份为 {}）：{why}",
-                        backup.display()
-                    )),
-                }
-            }
-        }
-    }
-
-    /// 校验后原子写入（先写临时文件再改名）
-    pub fn save(&self, path: &Path) -> Result<()> {
-        self.validate()
-            .map_err(|errors| anyhow::anyhow!(errors.join("；")))?;
-        if let Some(directory) = path.parent() {
-            fs::create_dir_all(directory)?;
-        }
-        let temporary = path.with_extension("toml.tmp");
-        fs::write(&temporary, toml::to_string_pretty(self)?)?;
-        fs::rename(&temporary, path)?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -230,60 +173,5 @@ mod tests {
         assert_eq!(errors.len(), 3);
         assert!(errors.iter().any(|m| m.contains("轮询间隔")));
         assert!(errors.iter().any(|m| m.contains("点评差评阈值")));
-    }
-
-    #[test]
-    fn corrupt_file_falls_back() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
-        fs::write(&path, "this is = = not toml").unwrap();
-        let loaded = Config::load_or_default(&path);
-        assert_eq!(loaded.config, Config::default());
-        assert!(loaded.warning.unwrap().contains("默认配置"));
-        assert!(directory.path().join("config.toml.bad").exists());
-    }
-
-    #[test]
-    fn invalid_values_in_file_fall_back() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
-        fs::write(&path, "[poll]\ninterval_minutes = 999\n").unwrap();
-        let loaded = Config::load_or_default(&path);
-        assert_eq!(loaded.config, Config::default());
-        assert!(loaded.warning.unwrap().contains("轮询间隔"));
-    }
-
-    #[test]
-    fn partial_file_uses_defaults_for_rest() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
-        fs::write(&path, "[poll]\ninterval_minutes = 5\n").unwrap();
-        let loaded = Config::load_or_default(&path);
-        assert!(loaded.warning.is_none());
-        assert_eq!(loaded.config.poll.interval_minutes, 5);
-        assert_eq!(loaded.config.poll.jitter_percent, 20);
-    }
-
-    #[test]
-    fn save_roundtrip() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("sub").join("config.toml");
-        let mut config = Config::default();
-        config.rules.meituan_max_star = 2.0;
-        config.rules.platforms = vec![Platform::Dianping];
-        config.save(&path).unwrap();
-        assert_eq!(
-            Config::load_or_default(&path),
-            LoadedConfig {
-                config: config.clone(),
-                warning: None
-            }
-        );
-        config.poll.interval_minutes = 0;
-        assert!(config.save(&path).is_err(), "非法配置不写盘");
-        assert_eq!(
-            Config::load_or_default(&path).config.poll.interval_minutes,
-            3
-        );
     }
 }

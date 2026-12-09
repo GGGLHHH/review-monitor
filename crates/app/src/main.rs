@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod activation;
+mod channels;
 mod harvest;
 mod paths;
 mod tray;
@@ -9,14 +10,18 @@ mod webview;
 
 use chrono::Local;
 use paths::Paths;
-use rm_adapters::SqliteReviewStore;
 use rm_adapters::meituan::MeituanClient;
+use rm_adapters::{
+    SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore, WindowsToastNotifier,
+    windows_toast_notifier,
+};
 use rm_core::activation::Activation;
 use rm_core::config::{Config, LoadedConfig};
+use rm_core::config_store::ConfigStore;
 use rm_core::monitoring::{Credentials, Login, Poller, ReviewFilter};
-use rm_core::notify::{Alert, AlertKind, Dispatcher, toast_notifier};
+use rm_core::notify::{Alert, AlertKind, Notifier};
 use rm_core::reviews::fmt_star;
-use rm_core::{Platform, ReviewKey};
+use rm_core::{Platform, ReviewKey, diagnostics};
 use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
@@ -89,25 +94,31 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     };
     activation::clear(&paths.root);
-    if activation::register(&paths.root) && toast_notifier::app_id_enabled(activation::APP_ID) {
-        toast_notifier::set_app_id(activation::APP_ID);
+    if activation::register(&paths.root)
+        && windows_toast_notifier::app_id_enabled(activation::APP_ID)
+    {
+        windows_toast_notifier::set_app_id(activation::APP_ID);
         tracing::info!("通知使用自己的应用 ID {}", activation::APP_ID);
     } else {
         tracing::warn!("通知改用 PowerShell 的应用 ID");
     }
 
+    let config_store = TomlConfigStore::new(paths.config.clone());
     let LoadedConfig {
         config,
         warning: config_warning,
-    } = Config::load_or_default(&paths.config);
+    } = config_store.load();
     if let Some(warning) = &config_warning {
         tracing::warn!("{warning}");
     }
     let store = Box::new(SqliteReviewStore::open(&paths.db)?);
-    let dispatcher = Dispatcher::build(&config.notify.enabled);
+    // 和评价存储共用 data.db，在它建好库文件之后再开
+    let secrets = Box::new(SqliteSecretStore::open(&paths.db, SecretSealing::Dpapi)?);
+    let dispatcher = channels::build_dispatcher(&config);
     let poller = Rc::new(RefCell::new(Poller::new(
         config.clone(),
         store,
+        secrets,
         dispatcher,
         Instant::now(),
     )));
@@ -191,11 +202,14 @@ fn run() -> anyhow::Result<()> {
             window_shown.set(false);
             sync();
             if !told.replace(true) {
-                Dispatcher::build(&["toast".into()]).system(&Alert::system(
+                let alert = Alert::system(
                     AlertKind::LoginRestored,
                     "差评监控仍在后台运行",
                     "关闭窗口不会停止监控。要退出请右键托盘图标 → 退出。",
-                ));
+                );
+                if let Err(e) = WindowsToastNotifier::default().send(&alert) {
+                    tracing::warn!("「仍在后台运行」的提示没有弹出: {e}");
+                }
             }
             slint::CloseRequestResponse::HideWindow
         });
@@ -234,7 +248,7 @@ fn run() -> anyhow::Result<()> {
         ui.on_mark_read(move |key| {
             let mut poller = poller.borrow_mut();
             if let Err(e) = poller.store.mark_read(&key) {
-                tracing::warn!("标为已读失败 {key}: {e:#}");
+                tracing::warn!("标为已读失败 {key}: {}", diagnostics::error_chain(&e));
             }
             poller.list_dirty = true;
         });
@@ -244,7 +258,7 @@ fn run() -> anyhow::Result<()> {
         ui.on_mark_unread(move |key| {
             let mut poller = poller.borrow_mut();
             if let Err(e) = poller.store.mark_unread(&key) {
-                tracing::warn!("标为未读失败 {key}: {e:#}");
+                tracing::warn!("标为未读失败 {key}: {}", diagnostics::error_chain(&e));
             }
             poller.list_dirty = true;
         });
@@ -269,14 +283,14 @@ fn run() -> anyhow::Result<()> {
     {
         let poller = poller.clone();
         let weak_ui = ui.as_weak();
-        let path = paths.config.clone();
         let banner = banner.clone();
+        // 启动时读过配置以后只有这里还要用 config_store，直接移进来
         ui.on_save_settings(move || {
             let Some(ui) = weak_ui.upgrade() else { return };
             let config = settings_from_ui(&ui, poller.borrow().config());
-            match config.save(&path) {
+            match config_store.save(&config) {
                 Ok(()) => {
-                    let dispatcher = Dispatcher::build(&config.notify.enabled);
+                    let dispatcher = channels::build_dispatcher(&config);
                     poller
                         .borrow_mut()
                         .set_config(config, dispatcher, Instant::now());

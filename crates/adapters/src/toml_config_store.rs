@@ -1,0 +1,333 @@
+//! 配置端口的 config.toml 实现：损坏回退默认值、`.bad` 备份、原子保存。
+//!
+//! 文件里的段名、字段名、取值写法都和旧版（rm-core 里 derive serde 的 `Config`）一样：
+//! 新旧版本可以互相读对方保存的文件。默认值只在核心的 `Config::default()` 写一份。
+use rm_core::Platform;
+use rm_core::config::{Config, LoadedConfig, NotifyConfig, PollConfig, RulesConfig};
+use rm_core::config_store::{ConfigError, ConfigStore};
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+
+/// 配置存在一个 toml 文件里。克隆出的句柄指向同一个文件
+#[derive(Debug, Clone)]
+pub struct TomlConfigStore {
+    path: PathBuf,
+}
+
+impl TomlConfigStore {
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+/// 整个文件。缺的段、缺的字段用默认值
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct ConfigFile {
+    poll: PollSection,
+    rules: RulesSection,
+    notify: NotifySection,
+}
+
+/// `[poll]` 段
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct PollSection {
+    interval_minutes: u32,
+    jitter_percent: u32,
+    overlap_minutes: u32,
+    first_run_lookback_hours: u32,
+    max_pages: u32,
+}
+
+/// `[rules]` 段
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct RulesSection {
+    meituan_max_star: f32,
+    dianping_max_star: f32,
+    platforms: Vec<PlatformName>,
+    only_unreplied: bool,
+    alert_existing_on_first_run: bool,
+}
+
+/// `[notify]` 段
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct NotifySection {
+    enabled: Vec<String>,
+}
+
+/// 文件里平台的写法：`"meituan"`、`"dianping"`
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PlatformName {
+    Meituan,
+    Dianping,
+}
+
+impl Default for ConfigFile {
+    fn default() -> Self {
+        Self::from(&Config::default())
+    }
+}
+impl Default for PollSection {
+    fn default() -> Self {
+        Self::from(&PollConfig::default())
+    }
+}
+impl Default for RulesSection {
+    fn default() -> Self {
+        Self::from(&RulesConfig::default())
+    }
+}
+impl Default for NotifySection {
+    fn default() -> Self {
+        Self::from(&NotifyConfig::default())
+    }
+}
+
+impl From<&Config> for ConfigFile {
+    fn from(config: &Config) -> Self {
+        Self {
+            poll: PollSection::from(&config.poll),
+            rules: RulesSection::from(&config.rules),
+            notify: NotifySection::from(&config.notify),
+        }
+    }
+}
+impl From<ConfigFile> for Config {
+    fn from(file: ConfigFile) -> Self {
+        Self {
+            poll: file.poll.into(),
+            rules: file.rules.into(),
+            notify: file.notify.into(),
+        }
+    }
+}
+
+impl From<&PollConfig> for PollSection {
+    fn from(poll: &PollConfig) -> Self {
+        Self {
+            interval_minutes: poll.interval_minutes,
+            jitter_percent: poll.jitter_percent,
+            overlap_minutes: poll.overlap_minutes,
+            first_run_lookback_hours: poll.first_run_lookback_hours,
+            max_pages: poll.max_pages,
+        }
+    }
+}
+impl From<PollSection> for PollConfig {
+    fn from(poll: PollSection) -> Self {
+        Self {
+            interval_minutes: poll.interval_minutes,
+            jitter_percent: poll.jitter_percent,
+            overlap_minutes: poll.overlap_minutes,
+            first_run_lookback_hours: poll.first_run_lookback_hours,
+            max_pages: poll.max_pages,
+        }
+    }
+}
+
+impl From<&RulesConfig> for RulesSection {
+    fn from(rules: &RulesConfig) -> Self {
+        Self {
+            meituan_max_star: rules.meituan_max_star,
+            dianping_max_star: rules.dianping_max_star,
+            platforms: rules
+                .platforms
+                .iter()
+                .copied()
+                .map(PlatformName::from)
+                .collect(),
+            only_unreplied: rules.only_unreplied,
+            alert_existing_on_first_run: rules.alert_existing_on_first_run,
+        }
+    }
+}
+impl From<RulesSection> for RulesConfig {
+    fn from(rules: RulesSection) -> Self {
+        Self {
+            meituan_max_star: rules.meituan_max_star,
+            dianping_max_star: rules.dianping_max_star,
+            platforms: rules.platforms.into_iter().map(Platform::from).collect(),
+            only_unreplied: rules.only_unreplied,
+            alert_existing_on_first_run: rules.alert_existing_on_first_run,
+        }
+    }
+}
+
+impl From<&NotifyConfig> for NotifySection {
+    fn from(notify: &NotifyConfig) -> Self {
+        Self {
+            enabled: notify.enabled.clone(),
+        }
+    }
+}
+impl From<NotifySection> for NotifyConfig {
+    fn from(notify: NotifySection) -> Self {
+        Self {
+            enabled: notify.enabled,
+        }
+    }
+}
+
+impl From<Platform> for PlatformName {
+    fn from(platform: Platform) -> Self {
+        match platform {
+            Platform::Meituan => PlatformName::Meituan,
+            Platform::Dianping => PlatformName::Dianping,
+        }
+    }
+}
+impl From<PlatformName> for Platform {
+    fn from(name: PlatformName) -> Self {
+        match name {
+            PlatformName::Meituan => Platform::Meituan,
+            PlatformName::Dianping => Platform::Dianping,
+        }
+    }
+}
+
+fn storage(error: impl Into<Box<dyn Error + Send + Sync>>) -> ConfigError {
+    ConfigError::Storage {
+        source: error.into(),
+    }
+}
+
+impl ConfigStore for TomlConfigStore {
+    fn load(&self) -> LoadedConfig {
+        let path = &self.path;
+        let Ok(text) = fs::read_to_string(path) else {
+            return LoadedConfig {
+                config: Config::default(),
+                warning: None,
+            };
+        };
+        let parsed: Result<ConfigFile, _> = toml::from_str(&text);
+        let checked = parsed
+            .map(Config::from)
+            .map_err(|e| e.to_string())
+            .and_then(|config| match config.validate() {
+                Ok(()) => Ok(config),
+                Err(errors) => Err(errors.join("；")),
+            });
+        match checked {
+            Ok(config) => LoadedConfig {
+                config,
+                warning: None,
+            },
+            Err(why) => {
+                let backup = path.with_extension("toml.bad");
+                let _ = fs::copy(path, &backup);
+                LoadedConfig {
+                    config: Config::default(),
+                    warning: Some(format!(
+                        "配置文件有误，已改用默认配置（原文件备份为 {}）：{why}",
+                        backup.display()
+                    )),
+                }
+            }
+        }
+    }
+
+    fn save(&self, config: &Config) -> Result<(), ConfigError> {
+        config
+            .validate()
+            .map_err(|problems| ConfigError::Invalid { problems })?;
+        let path = &self.path;
+        if let Some(directory) = path.parent() {
+            fs::create_dir_all(directory).map_err(storage)?;
+        }
+        let text = toml::to_string_pretty(&ConfigFile::from(config)).map_err(storage)?;
+        let temporary = path.with_extension("toml.tmp");
+        fs::write(&temporary, text).map_err(storage)?;
+        fs::rename(&temporary, path).map_err(storage)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_file_falls_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, "this is = = not toml").unwrap();
+        let loaded = TomlConfigStore::new(path).load();
+        assert_eq!(loaded.config, Config::default());
+        assert!(loaded.warning.unwrap().contains("默认配置"));
+        assert!(directory.path().join("config.toml.bad").exists());
+    }
+
+    #[test]
+    fn invalid_values_in_file_fall_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, "[poll]\ninterval_minutes = 999\n").unwrap();
+        let loaded = TomlConfigStore::new(path).load();
+        assert_eq!(loaded.config, Config::default());
+        assert!(loaded.warning.unwrap().contains("轮询间隔"));
+    }
+
+    #[test]
+    fn partial_file_uses_defaults_for_rest() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, "[poll]\ninterval_minutes = 5\n").unwrap();
+        let loaded = TomlConfigStore::new(path).load();
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.config.poll.interval_minutes, 5);
+        assert_eq!(loaded.config.poll.jitter_percent, 20);
+    }
+
+    #[test]
+    fn save_roundtrip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sub").join("config.toml");
+        let store = TomlConfigStore::new(path);
+        let mut config = Config::default();
+        config.rules.meituan_max_star = 2.0;
+        config.rules.platforms = vec![Platform::Dianping];
+        store.save(&config).unwrap();
+        assert_eq!(
+            store.load(),
+            LoadedConfig {
+                config: config.clone(),
+                warning: None
+            }
+        );
+        config.poll.interval_minutes = 0;
+        assert!(
+            matches!(store.save(&config), Err(ConfigError::Invalid { .. })),
+            "非法配置不写盘"
+        );
+        assert_eq!(store.load().config.poll.interval_minutes, 3);
+    }
+
+    #[test]
+    fn saved_file_keeps_field_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        TomlConfigStore::new(path.clone())
+            .save(&Config::default())
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for expected in [
+            "[poll]",
+            "interval_minutes = 3",
+            "[rules]",
+            // 和旧版一样用 to_string_pretty：多于一项的数组一行一项
+            "platforms = [\n    \"meituan\",\n    \"dianping\",\n]",
+            "[notify]",
+            r#"enabled = ["toast"]"#,
+        ] {
+            assert!(text.contains(expected), "缺 {expected}：\n{text}");
+        }
+    }
+}

@@ -1,8 +1,6 @@
 //! 把提醒分发给启用的渠道：新差评走发件箱（可重试），系统消息直接发。
 use super::alert::Alert;
 use super::notifier::Notifier;
-#[cfg(windows)]
-use super::toast_notifier::ToastNotifier;
 use crate::monitoring::{ReviewStore, StoreError};
 
 pub struct Dispatcher {
@@ -20,26 +18,6 @@ impl Dispatcher {
     #[must_use]
     pub fn new(notifiers: Vec<Box<dyn Notifier>>) -> Self {
         Self { notifiers }
-    }
-
-    /// 按配置里启用的 id 构建渠道
-    pub fn build(enabled: &[String]) -> Self {
-        #[cfg_attr(
-            not(windows),
-            expect(
-                unused_mut,
-                reason = "非 Windows 上没有内置渠道（安卓的通知由 rm-ffi 另外接），notifiers 不会被改"
-            )
-        )]
-        let mut notifiers: Vec<Box<dyn Notifier>> = Vec::new();
-        for id in enabled {
-            match id.as_str() {
-                #[cfg(windows)]
-                "toast" => notifiers.push(Box::new(ToastNotifier::default())),
-                other => tracing::warn!("未知推送渠道 {other}，已忽略"),
-            }
-        }
-        Self::new(notifiers)
     }
 
     #[must_use]
@@ -68,8 +46,8 @@ impl Dispatcher {
                     report.sent += 1;
                 }
                 Err(e) => {
-                    tracing::warn!("推送失败 {} {}: {e:#}", item.notifier, item.review_key);
-                    store.mark_failed(item.id, now_ms, &format!("{e:#}"))?;
+                    tracing::warn!("推送失败 {} {}: {e}", item.notifier, item.review_key);
+                    store.mark_failed(item.id, now_ms, &e.to_string())?;
                     report.failed += 1;
                 }
             }
@@ -81,7 +59,7 @@ impl Dispatcher {
     pub fn system(&self, alert: &Alert) {
         for notifier in &self.notifiers {
             if let Err(e) = notifier.send(alert) {
-                tracing::warn!("系统消息推送失败 {}: {e:#}", notifier.id());
+                tracing::warn!("系统消息推送失败 {}: {e}", notifier.id());
             }
         }
     }
@@ -91,6 +69,7 @@ impl Dispatcher {
 mod tests {
     use super::*;
     use crate::monitoring::{InMemoryReviewStore, IngestMode};
+    use crate::notify::NotifyError;
     use crate::reviews::{Platform, Review, Rules};
     use chrono::{Local, TimeZone};
     use std::sync::{Arc, Mutex};
@@ -120,12 +99,14 @@ mod tests {
         fn id(&self) -> &'static str {
             self.id
         }
-        fn send(&self, alert: &Alert) -> anyhow::Result<()> {
+        fn send(&self, alert: &Alert) -> Result<(), NotifyError> {
             self.got.lock().unwrap().push(alert.title.clone());
             if self.ok {
                 Ok(())
             } else {
-                anyhow::bail!("down")
+                Err(NotifyError::Unreachable {
+                    reason: "down".into(),
+                })
             }
         }
     }

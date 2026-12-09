@@ -2,6 +2,8 @@
 pub mod activation;
 pub mod browsing;
 pub mod config;
+pub mod config_store;
+pub mod diagnostics;
 pub mod monitoring;
 pub mod notify;
 pub mod reviews;

@@ -3,8 +3,7 @@
 //! 登录完成后宿主把它交给 Poller，之后所有请求都由程序直接带着它发，网页就可以关掉了。
 //! 接口续发的 cookie（[`CookieUpdate`]，由评价来源从 Set-Cookie 解析）会更新它，和浏览器的行为一致，
 //! 免得会话因为 cookie 没续上而提前失效。
-//! 存在 data.db 的 state 表里；Windows 上先用 DPAPI 加密（只有当前 Windows 用户能解开），
-//! 安卓的数据目录本身是应用私有的，不另外加密。
+//! 存在哪、怎么加密由 [`SecretStore`](super::SecretStore) 的实现决定。
 use std::collections::BTreeMap;
 
 /// 经营宝的会话凭据（httpOnly），单独带它就能通过鉴权
@@ -23,10 +22,9 @@ pub enum CookieUpdate {
     },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Credentials {
     pub cookies: BTreeMap<String, String>,
-    #[serde(default)]
     pub user_agent: String,
 }
 
@@ -75,113 +73,6 @@ impl Credentials {
             CookieUpdate::Remove { name } => self.cookies.remove(name).is_some(),
         }
     }
-
-    #[must_use]
-    pub fn seal(&self) -> String {
-        hex(&sys::protect(
-            serde_json::to_string(self).unwrap_or_default().as_bytes(),
-        ))
-    }
-
-    /// 解不开（换了 Windows 用户、数据损坏）就当没有凭证，重新登录即可
-    #[must_use]
-    pub fn unseal(sealed: &str) -> Option<Self> {
-        let raw = unhex(sealed)?;
-        serde_json::from_slice(&sys::unprotect(&raw)?).ok()
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
-}
-
-#[cfg(windows)]
-mod sys {
-    #![expect(unsafe_code, reason = "Windows 的 DPAPI 只能经 FFI 调")]
-    use std::slice;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-    };
-
-    fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
-        // SAFETY: 只在 CryptProtectData / CryptUnprotectData 成功后调用：out 指向系统分配的 cbData 字节（DPAPI 的输出带头部，不会是空的），
-        // 释放之前一直有效；这里先复制出来
-        let bytes = unsafe { slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
-        // SAFETY: pbData 是系统用 LocalAlloc 分配的，只在这里释放一次，之后不再用
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
-        }
-        bytes
-    }
-
-    pub fn protect(data: &[u8]) -> Vec<u8> {
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
-            pbData: data.as_ptr() as *mut u8,
-        };
-        let mut out = CRYPT_INTEGER_BLOB::default();
-        // SAFETY: input 借用 data，调用期间 data 一直活着且系统只读它；out 是本地变量，由系统写入
-        match unsafe {
-            CryptProtectData(
-                &input,
-                None,
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        } {
-            Ok(()) => take(out),
-            Err(e) => {
-                tracing::error!("DPAPI 加密失败: {e}");
-                Vec::new()
-            }
-        }
-    }
-
-    pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
-            pbData: data.as_ptr() as *mut u8,
-        };
-        let mut out = CRYPT_INTEGER_BLOB::default();
-        // SAFETY: 同 protect：input 借用 data、系统只读；out 是本地变量
-        unsafe {
-            CryptUnprotectData(
-                &input,
-                None,
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        }
-        .ok()?;
-        Some(take(out))
-    }
-}
-
-#[cfg(not(windows))]
-mod sys {
-    pub fn protect(data: &[u8]) -> Vec<u8> {
-        data.to_vec()
-    }
-    pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
-        Some(data.to_vec())
-    }
 }
 
 #[cfg(test)]
@@ -224,18 +115,5 @@ mod tests {
         assert!(credentials.apply(&remove("c")));
         assert_eq!(credentials.header(), "a=9");
         assert!(!credentials.apply(&remove("zzz")));
-    }
-
-    #[test]
-    fn seal_roundtrip() {
-        let credentials = Credentials::from_header("bsid=秘密; x=1", "Mozilla/5.0");
-        let sealed = credentials.seal();
-        assert!(
-            !sealed.contains("bsid"),
-            "存库的是密文/十六进制，不是明文 cookie"
-        );
-        assert_eq!(Credentials::unseal(&sealed), Some(credentials));
-        assert_eq!(Credentials::unseal("zz"), None);
-        assert_eq!(Credentials::unseal("abc"), None);
     }
 }

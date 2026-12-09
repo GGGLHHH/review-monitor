@@ -2,15 +2,14 @@
 //!
 //! 点通知会打开 `review-monitor://` 链接（protocol 激活）：程序退出后从操作中心点也有效。
 //! 链接的注册、转发在 app 里做（`crates/app/src/activation.rs`）。
-use super::alert::Alert;
-use super::notifier::Notifier;
-use crate::activation::Activation;
+use rm_core::activation::Activation;
+use rm_core::notify::{Alert, Notifier, NotifyError};
 use std::sync::OnceLock;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{
     NotificationSetting, ToastNotification, ToastNotificationManager,
 };
-use windows::core::HSTRING;
+use windows::core::{Error, HSTRING};
 
 /// 没注册自己的应用 ID 时借用 PowerShell 的，通知照样能弹，只是标题栏显示「Windows PowerShell」
 pub const POWERSHELL_APP_ID: &str =
@@ -18,7 +17,7 @@ pub const POWERSHELL_APP_ID: &str =
 
 static APP_ID: OnceLock<String> = OnceLock::new();
 
-/// 启动时调用一次：设置通知用的应用 ID（之后新建的 ToastNotifier 都用它）
+/// 启动时调用一次：设置通知用的应用 ID（之后新建的 WindowsToastNotifier 都用它）
 pub fn set_app_id(id: &str) {
     let _ = APP_ID.set(id.to_string());
 }
@@ -31,11 +30,12 @@ pub fn app_id_enabled(id: &str) -> bool {
         .is_ok_and(|setting| setting == NotificationSetting::Enabled)
 }
 
-pub struct ToastNotifier {
+/// Windows 系统通知渠道，id 是 `"toast"`
+pub struct WindowsToastNotifier {
     app_id: String,
 }
 
-impl Default for ToastNotifier {
+impl Default for WindowsToastNotifier {
     fn default() -> Self {
         Self {
             app_id: APP_ID
@@ -66,25 +66,32 @@ pub fn toast_xml(alert: &Alert) -> String {
     )
 }
 
-impl Notifier for ToastNotifier {
-    fn id(&self) -> &'static str {
-        "toast"
-    }
-
-    fn send(&self, alert: &Alert) -> anyhow::Result<()> {
+impl WindowsToastNotifier {
+    fn show(&self, alert: &Alert) -> Result<(), Error> {
         let document = XmlDocument::new()?;
         document.LoadXml(&HSTRING::from(toast_xml(alert)))?;
         let toast = ToastNotification::CreateToastNotification(&document)?;
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&self.app_id))?
-            .Show(&toast)?;
-        Ok(())
+            .Show(&toast)
+    }
+}
+
+impl Notifier for WindowsToastNotifier {
+    fn id(&self) -> &'static str {
+        "toast"
+    }
+
+    fn send(&self, alert: &Alert) -> Result<(), NotifyError> {
+        self.show(alert).map_err(|e| NotifyError::Unreachable {
+            reason: format!("系统通知出错：{e}"),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notify::AlertKind;
+    use rm_core::notify::AlertKind;
 
     #[test]
     fn powershell_id_is_enabled() {

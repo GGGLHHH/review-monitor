@@ -11,16 +11,16 @@ use super::review_source::{
 };
 use super::review_store::{IngestMode, ReviewStore};
 use super::schedule::{backoff, next_delay};
+use super::secret_store::SecretStore;
 use super::store_id::StoreId;
 use crate::config::Config;
+use crate::diagnostics;
 use crate::notify::{Alert, AlertKind, Dispatcher};
 use crate::reviews::{Platform, TimeRange};
 use chrono::{DateTime, Local, TimeZone};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::VecDeque;
-use std::error::Error;
-use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: u32 = 20;
@@ -38,7 +38,6 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(3);
 const LOGIN_LOST_KEY: &str = "login_lost_notified";
 /// LOGIN_LOST_KEY 的特殊值：用户主动退出登录（不算掉线，不提醒，重新登录也不发「已恢复」）
 const MANUAL_LOGOUT: &str = "manual";
-const CREDENTIALS_KEY: &str = "credentials";
 
 #[derive(Debug, Clone)]
 pub struct Status {
@@ -99,6 +98,8 @@ enum State {
 pub struct Poller {
     config: Config,
     pub store: Box<dyn ReviewStore>,
+    /// 登录凭据存在这里（Windows 上加密）
+    secrets: Box<dyn SecretStore>,
     dispatcher: Dispatcher,
     rng: StdRng,
     state: State,
@@ -116,18 +117,6 @@ pub struct Poller {
     pub attention: bool,
 }
 
-/// 错误连同它的 source 链：「a：b：c」。[`StoreError`](super::StoreError) 的 Display 只是一句概括，
-/// 具体原因（比如 SQLite 的报错）在 source 里，打日志要带上
-fn error_chain(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let _ = write!(text, "：{cause}");
-        source = cause.source();
-    }
-    text
-}
-
 /// state 表里存成十进制文本的数字，没有或读不出来返回 None
 fn state_number(store: &dyn ReviewStore, key: &str) -> Option<i64> {
     let text = store.get_state(key).ok().flatten()?;
@@ -139,21 +128,24 @@ impl Poller {
     pub fn new(
         config: Config,
         store: Box<dyn ReviewStore>,
+        secrets: Box<dyn SecretStore>,
         dispatcher: Dispatcher,
         now: Instant,
     ) -> Self {
         let last_ok = state_number(store.as_ref(), "last_success")
             .and_then(|ms| Local.timestamp_millis_opt(ms).single());
-        let credentials = store
-            .get_state(CREDENTIALS_KEY)
-            .ok()
-            .flatten()
-            .filter(|sealed| !sealed.is_empty())
-            .and_then(|sealed| Credentials::unseal(&sealed))
-            .unwrap_or_default();
+        // 读不出来就当没登录过：重新登录即可
+        let credentials = match secrets.load_credentials() {
+            Ok(credentials) => credentials.unwrap_or_default(),
+            Err(e) => {
+                tracing::error!("读取登录 cookie 失败: {}", diagnostics::error_chain(&e));
+                Credentials::default()
+            }
+        };
         Self {
             config,
             store,
+            secrets,
             dispatcher,
             rng: StdRng::from_os_rng(),
             state: State::Idle {
@@ -223,21 +215,17 @@ impl Poller {
     /// 正在跑的一轮用的是旧账号，也作废，马上重来
     fn forget_store_ids(&mut self, now: Instant) {
         if let Err(e) = self.store.set_cached_store_ids(&[]) {
-            tracing::error!("清门店缓存失败: {}", error_chain(&e));
+            tracing::error!("清门店缓存失败: {}", diagnostics::error_chain(&e));
         }
         if matches!(self.state, State::Running(_)) {
             self.schedule_next(now, Duration::ZERO);
         }
     }
 
+    /// 空的凭据 = 清掉保存的
     fn save_credentials(&mut self) {
-        let sealed = if self.credentials.is_empty() {
-            String::new()
-        } else {
-            self.credentials.seal()
-        };
-        if let Err(e) = self.store.set_state(CREDENTIALS_KEY, &sealed) {
-            tracing::error!("保存登录 cookie 失败: {}", error_chain(&e));
+        if let Err(e) = self.secrets.save_credentials(&self.credentials) {
+            tracing::error!("保存登录 cookie 失败: {}", diagnostics::error_chain(&e));
         }
     }
 
@@ -245,7 +233,7 @@ impl Poller {
     pub fn set_config(&mut self, config: Config, dispatcher: Dispatcher, now: Instant) {
         if config.rules() != self.config.rules() {
             if let Err(e) = self.store.reclassify(&config.rules()) {
-                tracing::warn!("重新标记失败: {}", error_chain(&e));
+                tracing::warn!("重新标记失败: {}", diagnostics::error_chain(&e));
             }
             self.list_dirty = true;
         }
@@ -591,7 +579,7 @@ impl Poller {
                             cycle.new_bad += fresh.len() as u32;
                         }
                     }
-                    Err(e) => tracing::error!("入库失败: {}", error_chain(&e)),
+                    Err(e) => tracing::error!("入库失败: {}", diagnostics::error_chain(&e)),
                 }
                 self.list_dirty = true;
                 if page * PAGE_SIZE < parsed.total
@@ -752,7 +740,7 @@ impl Poller {
     fn flush(&mut self, now: Instant, now_ms: i64) {
         self.last_flush = now;
         if let Err(e) = self.dispatcher.flush(self.store.as_mut(), now_ms) {
-            tracing::error!("推送出错: {}", error_chain(&e));
+            tracing::error!("推送出错: {}", diagnostics::error_chain(&e));
         }
     }
 }
@@ -761,10 +749,10 @@ impl Poller {
 mod tests {
     use super::*;
     use crate::monitoring::{
-        CookieUpdate, InMemoryReviewSource, InMemoryReviewStore, ReviewFilter, SourceError,
-        SubmittedRequest, UnexpectedReason,
+        CookieUpdate, InMemoryReviewSource, InMemoryReviewStore, InMemorySecretStore, ReviewFilter,
+        SecretStore, SourceError, SubmittedRequest, UnexpectedReason,
     };
-    use crate::notify::Notifier;
+    use crate::notify::{Notifier, NotifyError};
     use crate::reviews::{Review, ReviewKey};
     use std::sync::{Arc, Mutex};
 
@@ -774,7 +762,7 @@ mod tests {
         fn id(&self) -> &'static str {
             "toast"
         }
-        fn send(&self, alert: &Alert) -> anyhow::Result<()> {
+        fn send(&self, alert: &Alert) -> Result<(), NotifyError> {
             self.0.lock().unwrap().push(alert.clone());
             Ok(())
         }
@@ -855,6 +843,7 @@ mod tests {
         poller: Poller,
         source: InMemoryReviewSource,
         store: InMemoryReviewStore,
+        secrets: InMemorySecretStore,
         now: Instant,
         now_ms: i64,
         alerts: Arc<Mutex<Vec<Alert>>>,
@@ -867,10 +856,12 @@ mod tests {
             source.log_in();
             source.set_stores(vec![store_id("10000001")]);
             seed(&source, START_MS);
+            let secrets = InMemorySecretStore::default();
             Harness {
-                poller: open_poller(&store, &alerts, now),
+                poller: open_poller(&store, &secrets, &alerts, now),
                 source,
                 store,
+                secrets,
                 now,
                 now_ms: START_MS,
                 alerts,
@@ -886,9 +877,10 @@ mod tests {
         /// 重启：同一个库、同一个来源，新建 Poller
         fn restart(&self) -> Harness {
             Harness {
-                poller: open_poller(&self.store, &self.alerts, self.now),
+                poller: open_poller(&self.store, &self.secrets, &self.alerts, self.now),
                 source: self.source.clone(),
                 store: self.store.clone(),
+                secrets: self.secrets.clone(),
                 now: self.now,
                 now_ms: self.now_ms,
                 alerts: self.alerts.clone(),
@@ -949,11 +941,18 @@ mod tests {
 
     fn open_poller(
         store: &InMemoryReviewStore,
+        secrets: &InMemorySecretStore,
         alerts: &Arc<Mutex<Vec<Alert>>>,
         now: Instant,
     ) -> Poller {
         let dispatcher = Dispatcher::new(vec![Box::new(Recorder(alerts.clone()))]);
-        Poller::new(Config::default(), Box::new(store.clone()), dispatcher, now)
+        Poller::new(
+            Config::default(),
+            Box::new(store.clone()),
+            Box::new(secrets.clone()),
+            dispatcher,
+            now,
+        )
     }
 
     #[test]
@@ -1264,6 +1263,10 @@ mod tests {
             !harness.poller.has_credentials(),
             "退出后库里的 cookie 也清掉了"
         );
+        assert!(
+            matches!(harness.secrets.load_credentials(), Ok(None)),
+            "密钥保管里也清掉了"
+        );
         harness.advance(4);
         assert!(
             alerts.lock().unwrap().is_empty(),
@@ -1375,13 +1378,14 @@ mod tests {
             "续发的 cookie 存进了库"
         );
         assert!(
-            !harness
-                .store
-                .get_state(CREDENTIALS_KEY)
+            harness
+                .secrets
+                .load_credentials()
                 .unwrap()
                 .unwrap()
-                .contains("bsid"),
-            "库里不是明文（Windows 上）或至少是编码过的"
+                .header()
+                .contains("fresh=1"),
+            "交给了密钥保管（存成什么样由适配器的测试管）"
         );
     }
 

@@ -1,0 +1,322 @@
+//! 密钥保管的 SQLite 实现：登录凭据存在 data.db 的 state 表里（键 `credentials`）。
+//!
+//! 值 = 十六进制小写（封装（JSON））。JSON 的字段和顺序、十六进制、封装方式都和旧版（rm-core 里的
+//! `Credentials::seal`）一字不差：升级后不用重新登录，退回旧版也能读新版存的。
+#[cfg(windows)]
+use crate::dpapi;
+use rm_core::monitoring::{Credentials, SecretError, SecretStore};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+
+/// state 表里存登录凭据的键（旧版就是它）
+const CREDENTIALS_KEY: &str = "credentials";
+
+/// 存库前怎么封装
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretSealing {
+    /// DPAPI 加密，只有当前 Windows 用户能解开（Windows 版）
+    #[cfg(windows)]
+    Dpapi,
+    /// 不加密（安卓：数据目录本身是应用私有的）
+    Plain,
+}
+
+/// 密钥存在 data.db 的 state 表里，和评价存储共用一个库文件（各开各的连接）
+pub struct SqliteSecretStore {
+    connection: Connection,
+    sealing: SecretSealing,
+}
+
+/// 存库的 JSON。字段顺序决定旧版能不能读，别动
+#[derive(Serialize, Deserialize)]
+struct StoredCredentials {
+    cookies: BTreeMap<String, String>,
+    #[serde(default)]
+    user_agent: String,
+}
+
+fn storage(error: rusqlite::Error) -> SecretError {
+    SecretError::Storage {
+        source: Box::new(error),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+impl SqliteSecretStore {
+    /// 打开（没有就新建）库文件，缺 state 表就建上
+    ///
+    /// # Errors
+    ///
+    /// 打不开文件、建表失败。
+    pub fn open(path: &Path, sealing: SecretSealing) -> Result<Self, SecretError> {
+        let connection = Connection::open(path).map_err(storage)?;
+        connection
+            .execute_batch("CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+            .map_err(storage)?;
+        Ok(Self {
+            connection,
+            sealing,
+        })
+    }
+
+    fn seal(&self, data: &[u8]) -> Result<Vec<u8>, SecretError> {
+        match self.sealing {
+            #[cfg(windows)]
+            SecretSealing::Dpapi => dpapi::protect(data).map_err(|e| SecretError::Seal {
+                source: Box::new(e),
+            }),
+            SecretSealing::Plain => Ok(data.to_vec()),
+        }
+    }
+
+    fn unseal(&self, data: &[u8]) -> Option<Vec<u8>> {
+        match self.sealing {
+            #[cfg(windows)]
+            SecretSealing::Dpapi => dpapi::unprotect(data),
+            SecretSealing::Plain => Some(data.to_vec()),
+        }
+    }
+
+    fn set_value(&self, value: &str) -> Result<(), SecretError> {
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO state(k,v) VALUES(?1,?2)",
+                params![CREDENTIALS_KEY, value],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+}
+
+impl SecretStore for SqliteSecretStore {
+    fn load_credentials(&self) -> Result<Option<Credentials>, SecretError> {
+        let value: Option<String> = self
+            .connection
+            .query_row("SELECT v FROM state WHERE k=?1", [CREDENTIALS_KEY], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(storage)?;
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        let stored: Option<StoredCredentials> = unhex(&value)
+            .and_then(|sealed| self.unseal(&sealed))
+            .and_then(|json| serde_json::from_slice(&json).ok());
+        let Some(stored) = stored else {
+            tracing::warn!("保存的登录 cookie 解不开（换了 Windows 用户或数据损坏），需要重新登录");
+            return Ok(None);
+        };
+        let credentials = Credentials {
+            cookies: stored.cookies,
+            user_agent: stored.user_agent,
+        };
+        Ok((!credentials.is_empty()).then_some(credentials))
+    }
+
+    fn save_credentials(&mut self, credentials: &Credentials) -> Result<(), SecretError> {
+        if credentials.is_empty() {
+            return self.set_value("");
+        }
+        let stored = StoredCredentials {
+            cookies: credentials.cookies.clone(),
+            user_agent: credentials.user_agent.clone(),
+        };
+        let json = serde_json::to_vec(&stored).map_err(|e| SecretError::Seal {
+            source: Box::new(e),
+        })?;
+        let sealed = self.seal(&json)?;
+        self.set_value(&hex(&sealed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SqliteReviewStore;
+    #[cfg(windows)]
+    use crate::dpapi;
+    use rm_core::monitoring::{Credentials, ReviewStore, SecretStore};
+    use rusqlite::Connection;
+    use std::path::PathBuf;
+
+    /// 这台机器上能用的封装方式
+    fn sealings() -> Vec<SecretSealing> {
+        vec![
+            #[cfg(windows)]
+            SecretSealing::Dpapi,
+            SecretSealing::Plain,
+        ]
+    }
+
+    fn state_value(path: &Path) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT v FROM state WHERE k='credentials'", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn write_state_value(path: &Path, value: &str) {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO state(k,v) VALUES('credentials',?1)",
+                [value],
+            )
+            .unwrap();
+    }
+
+    /// 旧版的封装：Windows 上 DPAPI，安卓上原样
+    fn seal_like_old_version(sealing: SecretSealing, data: &[u8]) -> Vec<u8> {
+        match sealing {
+            #[cfg(windows)]
+            SecretSealing::Dpapi => dpapi::protect(data).unwrap(),
+            SecretSealing::Plain => data.to_vec(),
+        }
+    }
+
+    fn unseal(sealing: SecretSealing, data: &[u8]) -> Vec<u8> {
+        match sealing {
+            #[cfg(windows)]
+            SecretSealing::Dpapi => dpapi::unprotect(data).unwrap(),
+            SecretSealing::Plain => data.to_vec(),
+        }
+    }
+
+    fn database(directory: &tempfile::TempDir) -> PathBuf {
+        directory.path().join("data.db")
+    }
+
+    #[test]
+    fn credentials_roundtrip_is_not_plaintext() {
+        for sealing in sealings() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = database(&directory);
+            let credentials = Credentials::from_header("bsid=秘密; x=1", "Mozilla/5.0");
+            SqliteSecretStore::open(&path, sealing)
+                .unwrap()
+                .save_credentials(&credentials)
+                .unwrap();
+            let secrets = SqliteSecretStore::open(&path, sealing).unwrap();
+            assert_eq!(
+                secrets.load_credentials().unwrap(),
+                Some(credentials),
+                "{sealing:?}"
+            );
+            assert!(
+                !state_value(&path).contains("bsid"),
+                "{sealing:?}：存库的是密文/十六进制，不是明文 cookie"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_credentials_use_old_json_layout() {
+        for sealing in sealings() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = database(&directory);
+            SqliteSecretStore::open(&path, sealing)
+                .unwrap()
+                .save_credentials(&Credentials::from_header("a=1", "UA"))
+                .unwrap();
+            let sealed = unhex(&state_value(&path)).unwrap();
+            assert_eq!(
+                String::from_utf8(unseal(sealing, &sealed)).unwrap(),
+                r#"{"cookies":{"a":"1"},"user_agent":"UA"}"#,
+                "{sealing:?}：旧版能读的 JSON"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_credentials_sealed_by_old_version() {
+        for sealing in sealings() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = database(&directory);
+            let secrets = SqliteSecretStore::open(&path, sealing).unwrap();
+            let old_json = br#"{"cookies":{"com.sankuai.meishi.fe.kdb-bsid":"x"}}"#;
+            write_state_value(&path, &hex(&seal_like_old_version(sealing, old_json)));
+            let credentials = secrets.load_credentials().unwrap().unwrap();
+            assert_eq!(credentials.session(), "x", "{sealing:?}");
+            assert_eq!(credentials.user_agent, "", "{sealing:?}：旧版没存 UA");
+        }
+    }
+
+    #[test]
+    fn undecryptable_value_is_none() {
+        for sealing in sealings() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = database(&directory);
+            let secrets = SqliteSecretStore::open(&path, sealing).unwrap();
+            for value in ["zz", "abc", "abcd"] {
+                write_state_value(&path, value);
+                assert_eq!(
+                    secrets.load_credentials().unwrap(),
+                    None,
+                    "{sealing:?} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_credentials_clear_the_value() {
+        for sealing in sealings() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = database(&directory);
+            let mut secrets = SqliteSecretStore::open(&path, sealing).unwrap();
+            secrets
+                .save_credentials(&Credentials::from_header("a=1", "UA"))
+                .unwrap();
+            secrets.save_credentials(&Credentials::default()).unwrap();
+            assert_eq!(state_value(&path), "", "{sealing:?}");
+            assert_eq!(secrets.load_credentials().unwrap(), None, "{sealing:?}");
+        }
+    }
+
+    #[test]
+    fn shares_database_with_review_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = database(&directory);
+        {
+            let mut store = SqliteReviewStore::open(&path).unwrap();
+            let mut secrets = SqliteSecretStore::open(&path, SecretSealing::Plain).unwrap();
+            store.set_state("initialized", "1").unwrap();
+            secrets
+                .save_credentials(&Credentials::from_header("a=1", "UA"))
+                .unwrap();
+        }
+        let store = SqliteReviewStore::open(&path).unwrap();
+        let secrets = SqliteSecretStore::open(&path, SecretSealing::Plain).unwrap();
+        assert_eq!(
+            store.get_state("initialized").unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            secrets.load_credentials().unwrap(),
+            Some(Credentials::from_header("a=1", "UA"))
+        );
+    }
+}
