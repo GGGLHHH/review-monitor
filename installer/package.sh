@@ -16,10 +16,10 @@ RAW="target/release/review-monitor.exe"
 PROTECTED="target/release/review-monitor.protected.exe"
 PROJECT="installer/review-monitor.vmp"
 
-echo "==> 1/3 编译 release"
+echo "==> 1/4 编译 release"
 cargo build --release --bin review-monitor
 
-echo "==> 2/3 VMProtect 加壳"
+echo "==> 2/4 VMProtect 加壳"
 rm -f "$PROTECTED"
 if [ -f "$PROJECT" ]; then
   MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 "$VMPROTECT" "$RAW" "$PROTECTED" -pf "$PROJECT"
@@ -28,7 +28,14 @@ else
 fi
 [ -f "$PROTECTED" ] || { echo "加壳失败：没有生成 $PROTECTED" >&2; exit 1; }
 
-echo "==> 3/3 Inno Setup 打包 → $OUT"
+echo "==> 3/4 准备 WebView2 引导安装器"
+BOOT="installer/MicrosoftEdgeWebview2Setup.exe"
+if [ ! -f "$BOOT" ]; then
+  curl -L -sS --fail -o "$BOOT" "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+fi
+[ -f "$BOOT" ] || { echo "WebView2 引导器下载失败：$BOOT" >&2; exit 1; }
+
+echo "==> 4/4 Inno Setup 打包 → $OUT"
 MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 "$ISCC" /Q installer/review-monitor.iss "/DOutputDir=$OUT"
 
 echo "完成，安装包在：$OUT"

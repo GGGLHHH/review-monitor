@@ -6,6 +6,8 @@ target/
 
 # 编译产物（exe 从源码构建，不进库；dist/说明.md 保留）
 dist/*.exe
+# WebView2 引导器：打包时现下，不进库
+installer/*.exe
 
 # 安卓
 android/.gradle/
