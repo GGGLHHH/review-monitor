@@ -80,15 +80,17 @@ impl Host {
         let handle = window.window_handle();
         let pending_urls: Rc<RefCell<VecDeque<String>>> = Rc::default();
         let new_window_urls = pending_urls.clone();
-        let mut builder = WebViewBuilder::new_with_web_context(context);
+        let builder = WebViewBuilder::new_with_web_context(context);
         // 仅调试版：设了 RM_CDP_PORT 就开远程调试端口，方便用 tools/cdp.mjs 看已登录的页面
         #[cfg(debug_assertions)]
-        if let Ok(port) = env::var("RM_CDP_PORT") {
+        let builder = if let Ok(port) = env::var("RM_CDP_PORT") {
             use wry::WebViewBuilderExtWindows;
-            builder = builder.with_additional_browser_args(format!(
+            builder.with_additional_browser_args(format!(
                 "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"
-            ));
-        }
+            ))
+        } else {
+            builder
+        };
         let webview = builder
             .with_url(START_URL)
             .with_initialization_script(REVEAL_JS)
