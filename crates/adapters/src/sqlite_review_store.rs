@@ -55,7 +55,7 @@ impl SqliteReviewStore {
                add_time INTEGER NOT NULL, star REAL NOT NULL, content TEXT NOT NULL,
                replied INTEGER NOT NULL, source TEXT NOT NULL, poi_name TEXT NOT NULL,
                user_name TEXT NOT NULL, is_bad INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0,
-               first_seen INTEGER NOT NULL);
+               alertable INTEGER NOT NULL DEFAULT 0, first_seen INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS reviews_time ON reviews(add_time DESC);
              CREATE TABLE IF NOT EXISTS outbox(
                id INTEGER PRIMARY KEY AUTOINCREMENT, review_key TEXT NOT NULL, notifier TEXT NOT NULL,
@@ -72,6 +72,7 @@ impl SqliteReviewStore {
             )
             .map_err(backend)?;
         add_system_outbox_created_at(&connection)?;
+        add_reviews_alertable(&connection)?;
         Ok(Self { connection })
     }
 
@@ -181,6 +182,24 @@ fn add_system_outbox_created_at(connection: &Connection) -> Result<(), StoreErro
     Ok(())
 }
 
+/// 早先建的 reviews 表没有 alertable 列，补上。旧行记 0：升级前就在库里的历史评价当作基线，
+/// 不会在升级那一刻被一次性补推出去（避免突然给关注者群发一堆旧差评）。旧版不读这一列，加列不影响退回旧版
+fn add_reviews_alertable(connection: &Connection) -> Result<(), StoreError> {
+    let has_column: bool = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('reviews') WHERE name='alertable'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    if !has_column {
+        connection
+            .execute_batch("ALTER TABLE reviews ADD COLUMN alertable INTEGER NOT NULL DEFAULT 0;")
+            .map_err(backend)?;
+    }
+    Ok(())
+}
+
 /// 哪个发件箱：两张表的状态列、重试列一样
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutboxTable {
@@ -212,12 +231,13 @@ impl ReviewStore for SqliteReviewStore {
         let mut fresh = Vec::new();
         for review in reviews {
             let bad = rules.is_bad(review);
+            let alertable = mode == IngestMode::Alert;
             let inserted = transaction.execute(
-                "INSERT OR IGNORE INTO reviews(key,platform,feedback_id,add_time,star,content,replied,source,poi_name,user_name,is_bad,first_seen)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "INSERT OR IGNORE INTO reviews(key,platform,feedback_id,add_time,star,content,replied,source,poi_name,user_name,is_bad,alertable,first_seen)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![review.key, review.platform.key_prefix(), review.feedback_id, review.add_time.timestamp_millis(),
                         review.star, review.content, review.replied, review.source, review.poi_name, review.user_name,
-                        bad, now_ms],
+                        bad, alertable, now_ms],
             ).map_err(backend)?;
             if inserted == 0 {
                 transaction
@@ -317,6 +337,23 @@ impl ReviewStore for SqliteReviewStore {
                 .map_err(backend)?;
         }
         transaction.commit().map_err(backend)
+    }
+
+    fn enqueue_alertable(&mut self, notifiers: &[&str], now_ms: i64) -> Result<u32, StoreError> {
+        let transaction = self.connection.transaction().map_err(backend)?;
+        let mut enqueued = 0u32;
+        for notifier in notifiers {
+            let added = transaction
+                .execute(
+                    "INSERT OR IGNORE INTO outbox(review_key, notifier, next_at)
+                     SELECT key, ?1, ?2 FROM reviews WHERE is_bad=1 AND alertable=1",
+                    params![notifier, now_ms],
+                )
+                .map_err(backend)?;
+            enqueued += u32::try_from(added).unwrap_or(u32::MAX);
+        }
+        transaction.commit().map_err(backend)?;
+        Ok(enqueued)
     }
 
     fn due_outbox(&self, now_ms: i64) -> Result<Vec<OutboxItem>, StoreError> {
@@ -571,6 +608,20 @@ mod tests {
     #[test]
     fn reclassify_relabels_without_outbox() {
         review_store_contract::reclassify_relabels_without_outbox(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn enqueue_alertable_backfills_current_bad() {
+        review_store_contract::enqueue_alertable_backfills_current_bad(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn enqueue_alertable_after_reclassify() {
+        review_store_contract::enqueue_alertable_after_reclassify(
             &mut SqliteReviewStore::open_in_memory().unwrap(),
         );
     }

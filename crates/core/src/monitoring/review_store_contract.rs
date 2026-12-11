@@ -320,6 +320,86 @@ pub fn reclassify_relabels_without_outbox(store: &mut dyn ReviewStore) {
     );
 }
 
+/// 「出现在列表里的差评都要推」：enqueue_alertable 把当前差评补进发件箱，首次基线的不补，重复调用不翻倍。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn enqueue_alertable_backfills_current_bad(store: &mut dyn ReviewStore) {
+    // 首次基线：一条 1★ 差评当基线（不提醒）
+    store
+        .ingest(
+            &[review(Platform::Meituan, 1, 1.0)],
+            &rules(),
+            &[],
+            IngestMode::Baseline,
+            NOW,
+        )
+        .expect("基线入库");
+    // 正常新差评：1★，Alert 模式，但入库时没开任何渠道（notifiers 空）
+    store
+        .ingest(
+            &[review(Platform::Meituan, 2, 1.0)],
+            &rules(),
+            &[],
+            IngestMode::Alert,
+            NOW,
+        )
+        .expect("入库");
+    assert!(
+        store.due_outbox(NOW).expect("取发件箱").is_empty(),
+        "入库时没开渠道，发件箱是空的"
+    );
+    // 开了 toast：补发件箱——Alert 的那条补，基线那条不补
+    let added = store.enqueue_alertable(&["toast"], NOW).expect("补发件箱");
+    assert_eq!(added, 1, "只补可提醒的那一条");
+    let due = store.due_outbox(NOW).expect("取发件箱");
+    assert_eq!(due.len(), 1, "发件箱里只有可提醒那条");
+    assert_eq!(
+        (due[0].review_key.as_str(), due[0].notifier.as_str()),
+        ("mt:2", "toast"),
+        "补的是 Alert 模式那条，渠道是 toast"
+    );
+    // 再调一次不会重复
+    let again = store.enqueue_alertable(&["toast"], NOW).expect("再补");
+    assert_eq!(again, 0, "已在发件箱的不重复补");
+    assert_eq!(store.due_outbox(NOW).expect("取发件箱").len(), 1, "还是一条");
+}
+
+/// 阈值放宽后，原来不是差评、现在变差评的评价，enqueue_alertable 会把它补进发件箱。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn enqueue_alertable_after_reclassify(store: &mut dyn ReviewStore) {
+    // 4★，阈值 3.5 时不是差评；Alert 模式入库（可提醒），当时就算开了渠道也不会进发件箱
+    store
+        .ingest(
+            &[review(Platform::Meituan, 1, 4.0)],
+            &rules(),
+            &["toast"],
+            IngestMode::Alert,
+            NOW,
+        )
+        .expect("入库");
+    assert!(
+        store.due_outbox(NOW).expect("取发件箱").is_empty(),
+        "4★ 在 3.5 阈值下不是差评，没进发件箱"
+    );
+    // 阈值提到 4 → 重新标记 → 4★ 变差评
+    let looser = Rules {
+        meituan_max_star: 4.0,
+        dianping_max_star: 4.0,
+        ..rules()
+    };
+    store.reclassify(&looser).expect("重新标记");
+    let added = store.enqueue_alertable(&["toast"], NOW).expect("补发件箱");
+    assert_eq!(added, 1, "现在变差评了，补一条");
+    let due = store.due_outbox(NOW).expect("取发件箱");
+    assert_eq!(due.len(), 1, "发件箱里只有那条 4★");
+    assert_eq!(due[0].review_key.as_str(), "mt:1", "补的就是那条 4★");
+}
+
 /// 不存在的发件项：查状态、记失败、标已发都报 [`StoreError::OutboxItemMissing`]。
 ///
 /// # Panics

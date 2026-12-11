@@ -748,6 +748,12 @@ impl Poller {
 
     fn flush(&mut self, now: Instant, now_ms: i64) {
         self.last_flush = now;
+        // 「出现在列表里的差评都要推」：每轮把当前仍是差评、可提醒的评价补进发件箱，
+        // 再统一发。改了阈值、开了渠道都靠这一步补齐，和列表用同一套判断。
+        let ids = self.dispatcher.ids();
+        if let Err(e) = self.store.enqueue_alertable(&ids, now_ms) {
+            tracing::error!("补发件箱出错: {}", diagnostics::error_chain(&e));
+        }
         if let Err(e) = self.dispatcher.flush(self.store.as_mut(), now_ms) {
             tracing::error!("推送出错: {}", diagnostics::error_chain(&e));
         }

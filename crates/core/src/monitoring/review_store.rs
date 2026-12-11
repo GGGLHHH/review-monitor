@@ -37,6 +37,11 @@ pub trait ReviewStore: Send {
     /// 阈值改了以后重新标记差评（不补发通知）
     fn reclassify(&mut self, rules: &Rules) -> Result<(), StoreError>;
 
+    /// 把当前仍算差评、且可提醒（首次基线评价除外）的评价，给这些渠道补进发件箱：
+    /// 已在发件箱里的（待发、已发、放弃）不重复。这样「出现在列表里的差评」和「会推送的」
+    /// 用同一套判断——改了阈值、开了新渠道以后，每轮靠它把两者对齐。返回这次新补了几条。
+    fn enqueue_alertable(&mut self, notifiers: &[&str], now_ms: i64) -> Result<u32, StoreError>;
+
     /// 到时间该发的发件项（按入队顺序）
     fn due_outbox(&self, now_ms: i64) -> Result<Vec<OutboxItem>, StoreError>;
 

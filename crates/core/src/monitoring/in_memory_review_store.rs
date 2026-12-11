@@ -8,7 +8,7 @@ use crate::notify::{AfterFailure, Alert};
 use crate::reviews::{Review, Rules};
 use chrono::{Local, TimeZone};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// 内存里的评价存储：没配数据库时可以用它起服务，测试也用它。
@@ -30,6 +30,8 @@ struct Data {
     last_system_outbox_id: i64,
     state: HashMap<String, String>,
     store_ids: Vec<StoreId>,
+    /// 首次基线之外、可提醒的评价 key（改阈值后补发件箱时用，基线评价永不补）
+    alertable: HashSet<String>,
 }
 
 struct OutboxRow {
@@ -183,6 +185,9 @@ impl ReviewStore for InMemoryReviewStore {
                         .unwrap_or_else(Local::now),
                 },
             );
+            if mode == IngestMode::Alert {
+                data.alertable.insert(review.key.clone());
+            }
             if is_bad {
                 if mode == IngestMode::Alert {
                     for notifier in notifiers {
@@ -251,6 +256,23 @@ impl ReviewStore for InMemoryReviewStore {
             stored.is_bad = rules.is_bad(&stored.review);
         }
         Ok(())
+    }
+
+    fn enqueue_alertable(&mut self, notifiers: &[&str], now_ms: i64) -> Result<u32, StoreError> {
+        let mut data = self.data()?;
+        let keys: Vec<String> = data
+            .reviews
+            .values()
+            .filter(|stored| stored.is_bad && data.alertable.contains(&stored.review.key))
+            .map(|stored| stored.review.key.clone())
+            .collect();
+        let before = data.outbox.len();
+        for key in keys {
+            for notifier in notifiers {
+                data.enqueue(&key, notifier, now_ms);
+            }
+        }
+        Ok(count(data.outbox.len() - before))
     }
 
     fn due_outbox(&self, now_ms: i64) -> Result<Vec<OutboxItem>, StoreError> {
@@ -445,6 +467,20 @@ mod tests {
     #[test]
     fn reclassify_relabels_without_outbox() {
         review_store_contract::reclassify_relabels_without_outbox(
+            &mut InMemoryReviewStore::default(),
+        );
+    }
+
+    #[test]
+    fn enqueue_alertable_backfills_current_bad() {
+        review_store_contract::enqueue_alertable_backfills_current_bad(
+            &mut InMemoryReviewStore::default(),
+        );
+    }
+
+    #[test]
+    fn enqueue_alertable_after_reclassify() {
+        review_store_contract::enqueue_alertable_after_reclassify(
             &mut InMemoryReviewStore::default(),
         );
     }
