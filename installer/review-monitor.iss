@@ -4,7 +4,7 @@
 ; 按用户安装到 %LOCALAPPDATA%\Programs，不要管理员权限；数据在 %APPDATA%\review-monitor，卸载不删。
 
 #define AppName "差评监控"
-#define AppVersion "0.1.2"
+#define AppVersion "0.1.3"
 #define AppExe "review-monitor.exe"
 ; 要打进安装包的可执行文件：默认用 VMProtect 加壳后的；加壳前可临时指到未加壳的
 #ifndef AppExeSource
