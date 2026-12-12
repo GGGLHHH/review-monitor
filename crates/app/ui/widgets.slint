@@ -139,6 +139,45 @@ export component Card inherits Rectangle {
     border-color: Theme.border;
 }
 
+// 分段选择：几个互斥的选项排成一条（列表头的「所有 / 已读 / 未读」）
+export component Segmented inherits Rectangle {
+    in property <[string]> items;
+    in-out property <int> current: 0;
+    callback changed(int);
+    height: 34px;
+    border-radius: 17px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.border;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        for item[i] in root.items: Rectangle {
+            min-width: st.preferred-width + 24px;
+            border-radius: 14px;
+            background: i == root.current ? Theme.accent.with-alpha(0.16) : sta.has-hover ? Theme.card-hover : transparent;
+            animate background { duration: 120ms; }
+            st := Text {
+                text: item;
+                color: i == root.current ? Theme.accent : Theme.sub;
+                font-size: 13px;
+                font-weight: i == root.current ? 700 : 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            sta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if i != root.current {
+                        root.current = i;
+                        root.changed(i);
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component Tag inherits Rectangle {
     in property <string> text;
     in property <color> tint: Theme.sub;

@@ -1,4 +1,4 @@
-import { Theme, PillButton, NavItem, Toggle, Card, Tag, MiniButton } from "widgets.slint";
+import { Theme, PillButton, NavItem, Toggle, Card, Tag, MiniButton, Segmented } from "widgets.slint";
 import { SettingsPage, RecipientRow } from "settings.slint";
 import { ListView } from "std-widgets.slint";
 
@@ -81,6 +81,8 @@ export component AppWindow inherits Window {
     in property <string> backend-hint;     // 后台页标题下的提示（定位评价的结果）
     in-out property <int> tab: 0;          // 0 差评 1 后台 2 设置
     in-out property <bool> only-bad: true;
+    // 列表头「所有 / 已读 / 未读」：0 / 1 / 2（和 read_filter.rs 一致）
+    in-out property <int> read-filter: 0;
 
     // ---- 设置页（Rust 读写）----
     in-out property <float> s-interval <=> settings.interval;
@@ -219,6 +221,7 @@ export component AppWindow inherits Window {
                         spacing: 10px;
                         Text { text: root.list-summary; color: Theme.sub; font-size: 13px; vertical-alignment: center; }
                         Text { text: root.push-message; color: root.push-ok ? Theme.good : Theme.bad; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        Segmented { items: ["所有", "已读", "未读"]; current <=> root.read-filter; changed => { root.filter-changed(root.only-bad); } }
                         Text { text: "只看差评"; color: Theme.sub; font-size: 13px; vertical-alignment: center; }
                         VerticalLayout { alignment: center;
                             Toggle { checked <=> root.only-bad; toggled(v) => { root.filter-changed(v); } } }
@@ -227,8 +230,11 @@ export component AppWindow inherits Window {
                     if root.rows.length == 0: Rectangle {
                         vertical-stretch: 1;
                         VerticalLayout { alignment: center; spacing: 6px;
-                            Text { text: "暂无差评"; color: Theme.sub; font-size: 16px; horizontal-alignment: center; }
-                            Text { text: "有新差评时会在这里出现，并弹出系统通知"; color: Theme.faint; font-size: 12px; horizontal-alignment: center; } }
+                            Text {
+                                text: (root.read-filter == 1 ? "没有已读的" : root.read-filter == 2 ? "没有未读的" : "暂无")
+                                    + (root.only-bad ? "差评" : "评价");
+                                color: Theme.sub; font-size: 16px; horizontal-alignment: center; }
+                            if root.read-filter == 0: Text { text: "有新差评时会在这里出现，并弹出系统通知"; color: Theme.faint; font-size: 12px; horizontal-alignment: center; } }
                     }
                     if root.rows.length > 0: ListView {
                         vertical-stretch: 1;

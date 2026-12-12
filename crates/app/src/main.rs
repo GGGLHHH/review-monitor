@@ -5,6 +5,7 @@ mod activation;
 mod channels;
 mod harvest;
 mod paths;
+mod read_filter;
 mod recipient_rows;
 mod tray;
 mod webview;
@@ -13,6 +14,7 @@ mod wechat_mp_account;
 use channels::{ChannelWarning, SavedSecrets};
 use chrono::Local;
 use paths::Paths;
+use read_filter::ReadFilter;
 use rm_adapters::meituan::MeituanClient;
 use rm_adapters::{
     SecretSealing, SqliteReviewStore, SqliteSecretStore, TomlConfigStore, WeChatMpNotifier,
@@ -1024,7 +1026,12 @@ fn refresh_rows(ui: &AppWindow, poller: &Poller, rows: &VecModel<ReviewRow>) {
     } else {
         ReviewFilter::All
     };
-    let list = poller.store.recent(LIST_LIMIT, filter).unwrap_or_default();
+    let read_filter = ReadFilter::from_index(ui.get_read_filter());
+    // 先取全部、按已读 / 未读筛完再截 LIST_LIMIT 条：先截再筛的话，较早的未读会被新的已读挤出列表
+    let mut list = poller.store.recent(u32::MAX, filter).unwrap_or_default();
+    let bad_total = list.iter().filter(|stored| stored.is_bad).count();
+    list.retain(|stored| read_filter.keeps(stored.read));
+    list.truncate(usize::try_from(LIST_LIMIT).unwrap_or(usize::MAX));
     let new_rows: Vec<ReviewRow> = list
         .iter()
         .map(|stored| {
@@ -1047,13 +1054,14 @@ fn refresh_rows(ui: &AppWindow, poller: &Poller, rows: &VecModel<ReviewRow>) {
     rows.set_vec(new_rows);
     let unread = poller.store.unread_bad_count().unwrap_or(0);
     ui.set_unread(unread as i32);
-    let bad_total = list.iter().filter(|stored| stored.is_bad).count();
+    let bad_shown = list.iter().filter(|stored| stored.is_bad).count();
     ui.set_list_summary(SharedString::from(if only_bad {
         format!("共 {bad_total} 条差评，未读 {unread} 条")
     } else {
         format!(
-            "最近 {} 条评价（其中差评 {bad_total} 条）",
-            rows.row_count()
+            "最近 {} 条{}评价（其中差评 {bad_shown} 条）",
+            rows.row_count(),
+            read_filter.label()
         )
     }));
 }
