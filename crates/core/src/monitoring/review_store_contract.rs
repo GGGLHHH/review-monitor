@@ -363,7 +363,11 @@ pub fn enqueue_alertable_backfills_current_bad(store: &mut dyn ReviewStore) {
     // 再调一次不会重复
     let again = store.enqueue_alertable(&["toast"], NOW).expect("再补");
     assert_eq!(again, 0, "已在发件箱的不重复补");
-    assert_eq!(store.due_outbox(NOW).expect("取发件箱").len(), 1, "还是一条");
+    assert_eq!(
+        store.due_outbox(NOW).expect("取发件箱").len(),
+        1,
+        "还是一条"
+    );
 }
 
 /// 阈值放宽后，原来不是差评、现在变差评的评价，enqueue_alertable 会把它补进发件箱。

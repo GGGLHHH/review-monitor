@@ -128,11 +128,16 @@ impl Poller {
     #[must_use]
     pub fn new(
         config: Config,
-        store: Box<dyn ReviewStore>,
+        mut store: Box<dyn ReviewStore>,
         secrets: Box<dyn SecretStore>,
         dispatcher: Dispatcher,
         now: Instant,
     ) -> Self {
+        // 按当前阈值重新标记一次：配置文件可能被直接改过，或升级换了判定。列表和推送都认库里的标记，
+        // 不重标就会出现「配置写的是 5 星，列表和推送却还按旧阈值」
+        if let Err(e) = store.reclassify(&config.rules()) {
+            tracing::warn!("启动时重新标记失败: {}", diagnostics::error_chain(&e));
+        }
         let last_ok = state_number(store.as_ref(), "last_success")
             .and_then(|ms| Local.timestamp_millis_opt(ms).single());
         // 读不出来就当没登录过：重新登录即可
@@ -976,6 +981,39 @@ mod tests {
             dispatcher,
             now,
         )
+    }
+
+    /// 配置文件直接改了阈值再启动：库里的差评标记按新阈值重算
+    #[test]
+    fn startup_relabels_with_current_threshold() {
+        let mut store = InMemoryReviewStore::default();
+        store
+            .ingest(
+                &[review(Platform::Meituan, 1, 4.0, START_MS)],
+                &Config::default().rules(),
+                &[],
+                IngestMode::Alert,
+                START_MS,
+            )
+            .unwrap();
+        assert!(
+            store.recent(10, ReviewFilter::BadOnly).unwrap().is_empty(),
+            "默认 3.5★ 时 4★ 不是差评"
+        );
+        let mut config = Config::default();
+        config.rules.meituan_max_star = 5.0;
+        let _poller = Poller::new(
+            config,
+            Box::new(store.clone()),
+            Box::new(InMemorySecretStore::default()),
+            Dispatcher::new(vec![]),
+            Instant::now(),
+        );
+        assert_eq!(
+            store.recent(10, ReviewFilter::BadOnly).unwrap().len(),
+            1,
+            "阈值改成 5★ 后启动，4★ 算差评"
+        );
     }
 
     #[test]
