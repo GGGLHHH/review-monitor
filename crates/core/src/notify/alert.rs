@@ -25,9 +25,7 @@ impl AlertKind {
             Self::ApiError => "api_error",
         }
     }
-}
 
-impl AlertKind {
     /// 入队这类系统消息时，同一渠道还没发出的哪类消息就作废了：掉线和已恢复互相顶掉，
     /// 免得网络恢复后群里先收到「已恢复」再收到过时的「需要重新登录」
     #[must_use]

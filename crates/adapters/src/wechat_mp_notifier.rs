@@ -1,8 +1,11 @@
 //! 微信公众号（测试号）模板消息：用 appID + appsecret 换 access_token，再给每个接收人各发一条模板消息；
 //! 设置页「刷新关注者」也走这里拉关注者列表。
 //!
-//! appsecret、access_token 都是凭据，而且都拼在请求 URL 里：错误文本不拼 URL、不拼 ureq 的报错，
-//! 微信回的 errmsg 里要是带着它们也先抹掉；日志只打 appsecret 的末 4 位。
+//! appsecret、access_token 都是凭据：appsecret 放在换 token 的请求体里，access_token 拼在请求 URL 里。
+//! 错误文本不拼 URL、不拼 ureq 的报错，微信回的 errmsg 里要是带着它们也先抹掉；日志只打 appsecret 的末 4 位。
+//!
+//! token 用 stable_token 换：有效期内谁来要都给同一个，不会像 `/cgi-bin/token` 那样一换就把别处手里的顶掉。
+//! token、在用的模板、发到一半的进度在进程里按测试号共用一份（见 [`shared_state`]）。
 use crate::meituan::REVIEWS_PAGE;
 use chrono::{Local, TimeZone};
 use rm_core::config::WeChatMpConfig;
@@ -12,14 +15,14 @@ use rm_core::notify::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use ureq::config::Config;
 use ureq::http::Response;
 use ureq::{Agent, Body};
 
 const API_BASE: &str = "https://api.weixin.qq.com";
-const TOKEN_PATH: &str = "/cgi-bin/token";
+const TOKEN_PATH: &str = "/cgi-bin/stable_token";
 const SEND_PATH: &str = "/cgi-bin/message/template/send";
 /// 关注者列表（一页最多 1 万个 openid）
 const FOLLOWERS_PATH: &str = "/cgi-bin/user/get";
@@ -57,13 +60,46 @@ pub struct WeChatMpNotifier {
     base: String,
     app_id: String,
     secret: WeChatMpSecret,
-    /// 在用的模板 ID：配置里没写、或者被微信说不对了，就从测试号的模板里挑一个字段对得上的
-    template: Mutex<Option<String>>,
     /// 收提醒的人的 openid（配置里开着「接收提醒」的）
     open_ids: Vec<String>,
-    /// 换到的 access_token。发送都在一个线程上，锁只为满足 `Notifier: Sync`
+    /// token、模板、发送进度：同一个测试号在进程里共用一份
+    shared: Arc<Shared>,
+}
+
+/// 同一个测试号在进程里共用的状态。设置页每改一次都会重建渠道，「推送微信」、发测试、刷新关注者
+/// 也各自新建 notifier：各管各的就会反复换 token、丢掉发到一半的进度（重试时给已经收到的人再发一遍）
+#[derive(Default)]
+struct Shared {
+    /// 在用的模板 ID：配置里没写、或者被微信说不对了，就从测试号的模板里挑一个字段对得上的
+    template: Mutex<Option<String>>,
+    /// 换到的 access_token
     token: Mutex<Option<CachedToken>>,
     progress: Mutex<PartialDeliveries>,
+}
+
+/// 按「接口地址 + appID」取共用的状态（测试时每个模拟服务的地址不同，互不影响）
+fn shared_state(base: &str, app_id: &str) -> Arc<Shared> {
+    static ALL: OnceLock<Mutex<HashMap<String, Arc<Shared>>>> = OnceLock::new();
+    let mut all = lock_fresh(ALL.get_or_init(Mutex::default));
+    Arc::clone(all.entry(format!("{base}\n{app_id}")).or_default())
+}
+
+/// 换 token 时要不要强制换新
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    /// 缓存里的还能用就用它；不能用了向微信要（有效期内给的是同一个）
+    IfNeeded,
+    /// 微信说手里的 token 失效了：要一个新的
+    Force,
+}
+
+/// stable_token 的请求体
+#[derive(Serialize)]
+struct StableTokenRequest<'a> {
+    grant_type: &'static str,
+    appid: &'a str,
+    secret: &'a str,
+    force_refresh: bool,
 }
 
 /// 内存里缓存的 access_token
@@ -261,15 +297,17 @@ impl WeChatMpNotifier {
         config: &WeChatMpConfig,
         secret: &WeChatMpSecret,
     ) -> Self {
+        let shared = shared_state(&base, &config.app_id);
+        if !config.template_id.is_empty() {
+            *lock_fresh(&shared.template) = Some(config.template_id.clone());
+        }
         Self {
             agent,
             base,
             app_id: config.app_id.clone(),
             secret: secret.clone(),
-            template: Mutex::new(Some(config.template_id.clone()).filter(|id| !id.is_empty())),
             open_ids: config.receiving_open_ids(),
-            token: Mutex::new(None),
-            progress: Mutex::new(PartialDeliveries::default()),
+            shared,
         }
     }
 
@@ -368,7 +406,7 @@ impl WeChatMpNotifier {
         let message = WeChatMpMessage::from_alert(alert);
         let link = review_link(alert);
         let identity = alert.identity();
-        let mut delivered = lock_fresh(&self.progress).delivered(&identity);
+        let mut delivered = lock_fresh(&self.shared.progress).delivered(&identity);
         let mut rejections: Vec<String> = Vec::new();
         let mut gone: Vec<String> = Vec::new();
         let mut unreachable = None;
@@ -393,7 +431,7 @@ impl WeChatMpNotifier {
                 },
             }
         }
-        let mut progress = lock_fresh(&self.progress);
+        let mut progress = lock_fresh(&self.shared.progress);
         if let Some(error) = unreachable {
             progress.remember(&identity, delivered);
             return Err(error);
@@ -434,7 +472,7 @@ impl WeChatMpNotifier {
         });
         match sent {
             Err(CallFailure::BadTemplate(_)) => {
-                *lock_fresh(&self.template) = None;
+                *lock_fresh(&self.shared.template) = None;
                 let template_id = self.template_id().map_err(CallFailure::Other)?;
                 self.call_with_token(|token| {
                     self.post_template(token, &template_id, open_id, message, link)
@@ -451,7 +489,7 @@ impl WeChatMpNotifier {
 
     /// 在用的模板 ID；还没有就从测试号的模板里挑一个字段对得上的记下来
     fn template_id(&self) -> Result<String, NotifyError> {
-        let mut template = lock_fresh(&self.template);
+        let mut template = lock_fresh(&self.shared.template);
         if let Some(id) = template.as_ref() {
             return Ok(id.clone());
         }
@@ -502,11 +540,14 @@ impl WeChatMpNotifier {
         &self,
         call: impl Fn(&str) -> Result<T, CallFailure>,
     ) -> Result<T, CallFailure> {
-        let token = self.access_token().map_err(CallFailure::Other)?;
+        let token = self
+            .access_token(Refresh::IfNeeded)
+            .map_err(CallFailure::Other)?;
         match call(&token) {
             Err(CallFailure::StaleToken(_)) => {
-                *lock_fresh(&self.token) = None;
-                let token = self.access_token().map_err(CallFailure::Other)?;
+                let token = self
+                    .access_token(Refresh::Force)
+                    .map_err(CallFailure::Other)?;
                 call(&token)
             }
             other => other,
@@ -537,28 +578,37 @@ impl WeChatMpNotifier {
         }
     }
 
-    /// 缓存里的 access_token；没有或快到期了就换新的
-    fn access_token(&self) -> Result<String, NotifyError> {
-        let mut cached = lock_fresh(&self.token);
-        if let Some(token) = cached.as_ref()
+    /// 共用缓存里的 access_token；没有、快到期了或者要强制换新，就向微信要。
+    /// 换的时候拿着锁：几处同时要 token 时只换一次
+    fn access_token(&self, refresh: Refresh) -> Result<String, NotifyError> {
+        let mut cached = lock_fresh(&self.shared.token);
+        if refresh == Refresh::IfNeeded
+            && let Some(token) = cached.as_ref()
             && Instant::now() < token.refresh_at
         {
             return Ok(token.value.clone());
         }
-        let fetched = self.fetch_token()?;
+        let fetched = self.fetch_token(refresh)?;
         let value = fetched.value.clone();
         *cached = Some(fetched);
         Ok(value)
     }
 
-    fn fetch_token(&self) -> Result<CachedToken, NotifyError> {
+    fn fetch_token(&self, refresh: Refresh) -> Result<CachedToken, NotifyError> {
+        let request = StableTokenRequest {
+            grant_type: "client_credential",
+            appid: &self.app_id,
+            secret: self.secret.as_str(),
+            force_refresh: refresh == Refresh::Force,
+        };
+        let body = serde_json::to_string(&request).map_err(|_| NotifyError::Rejected {
+            reason: "换 access_token 的请求没能编成 JSON".into(),
+        })?;
         let outcome = self
             .agent
-            .get(format!("{}{TOKEN_PATH}", self.base))
-            .query("grant_type", "client_credential")
-            .query("appid", &self.app_id)
-            .query("secret", self.secret.as_str())
-            .call();
+            .post(format!("{}{TOKEN_PATH}", self.base))
+            .header("Content-Type", "application/json")
+            .send(body.as_str());
         let text = reply_text(outcome)?;
         let reply: TokenReply = serde_json::from_str(&text).map_err(|_| unexpected_reply())?;
         if reply.errcode != 0 || reply.access_token.is_empty() {
@@ -773,7 +823,7 @@ mod tests {
 
     impl Received {
         fn is_token(&self) -> bool {
-            self.target.starts_with("/cgi-bin/token?")
+            self.target == "/cgi-bin/stable_token"
         }
 
         fn json(&self) -> serde_json::Value {
@@ -949,11 +999,13 @@ mod tests {
         assert_eq!(notifier(&fake, &[ALICE]).send(&alert), Ok(()));
         let received = fake.drain();
         assert_eq!(received.len(), 2, "{received:?}");
-        assert_eq!(received[0].method, "GET");
-        assert_eq!(
-            received[0].target,
-            format!("/cgi-bin/token?grant_type=client_credential&appid={APP_ID}&secret={SECRET}")
-        );
+        assert_eq!(received[0].method, "POST");
+        assert_eq!(received[0].target, "/cgi-bin/stable_token");
+        let request = received[0].json();
+        assert_eq!(request["grant_type"], "client_credential");
+        assert_eq!(request["appid"], APP_ID);
+        assert_eq!(request["secret"], SECRET);
+        assert_eq!(request["force_refresh"], false, "平时不强制换新");
         assert_eq!(received[1].method, "POST");
         assert_eq!(
             received[1].target,
@@ -1062,8 +1114,54 @@ mod tests {
             .map(|request| request.target.as_str())
             .collect();
         assert_eq!(targets.len(), 4, "{targets:?}");
-        assert!(targets[2].starts_with("/cgi-bin/token?"), "{targets:?}");
+        assert_eq!(targets[2], "/cgi-bin/stable_token", "{targets:?}");
+        assert_eq!(
+            received[2].json()["force_refresh"],
+            true,
+            "微信说失效了才强制换新"
+        );
         assert!(targets[3].ends_with("access_token=TOKEN-2"), "{targets:?}");
+    }
+
+    /// 设置页每改一次都会重建 notifier，「推送微信」、发测试也各自新建：同一个测试号只换一次 token
+    #[test]
+    fn notifiers_share_token() {
+        let fake = FakeWeChat::serve(happy);
+        assert_eq!(notifier(&fake, &[ALICE]).send(&login_lost()), Ok(()));
+        assert_eq!(
+            notifier(&fake, &[ALICE]).send(&Alert::from_review(&review())),
+            Ok(())
+        );
+        assert_eq!(token_requests(&fake.drain()), 1, "第二个沿用第一个换到的");
+    }
+
+    /// 发到一半时设置改了（渠道重建）：重试的新 notifier 仍然跳过已经收到的人
+    #[test]
+    fn rebuilt_notifier_keeps_partial_progress() {
+        let mut bob_tries = 0;
+        let fake = FakeWeChat::serve(move |received| {
+            if received.is_token() {
+                return token("TOKEN-1", 7200);
+            }
+            if received.touser() == BOB {
+                bob_tries += 1;
+                if bob_tries == 1 {
+                    return errcode(45015, "response out of time limit");
+                }
+            }
+            ok()
+        });
+        let alert = Alert::from_review(&review());
+        assert!(notifier(&fake, &[ALICE, BOB]).send(&alert).is_err());
+        fake.drain();
+        assert_eq!(notifier(&fake, &[ALICE, BOB]).send(&alert), Ok(()));
+        let retried: Vec<String> = fake
+            .drain()
+            .iter()
+            .filter(|request| !request.is_token())
+            .map(Received::touser)
+            .collect();
+        assert_eq!(retried, [BOB], "ALICE 已经收到，不再发");
     }
 
     #[test]
@@ -1545,7 +1643,7 @@ mod tests {
     fn posted_template_ids(received: &[Received]) -> Vec<String> {
         received
             .iter()
-            .filter(|request| request.method == "POST")
+            .filter(|request| request.method == "POST" && !request.is_token())
             .map(|request| request.json()["template_id"].as_str().unwrap().to_string())
             .collect()
     }

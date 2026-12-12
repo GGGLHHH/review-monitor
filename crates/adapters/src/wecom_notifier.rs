@@ -12,6 +12,9 @@ use ureq::config::Config;
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// 企业微信表示「@ 所有人」的写法
 const WECOM_MENTION_ALL: &str = "@all";
+/// 企业微信那边临时的问题：系统繁忙、发得太频繁（一个机器人每分钟最多 20 条，补推一多就会碰上）。
+/// 当连不上处理：下一轮再发、不记失败次数
+const TRANSIENT_CODES: [i64; 2] = [-1, 45009];
 
 /// 企业微信群提醒渠道。不 derive Debug：里面有完整的机器人地址
 pub struct WeComNotifier {
@@ -129,6 +132,12 @@ impl WeComNotifier {
             }
         };
         let status = response.status().as_u16();
+        if status >= 500 {
+            // 企业微信那边临时出错：留到下一轮再发，不记失败次数
+            return Err(NotifyError::Unreachable {
+                reason: format!("企业微信返回 HTTP {status}，稍后自动重试"),
+            });
+        }
         if status != 200 {
             return Err(NotifyError::Rejected {
                 reason: format!("企业微信返回 HTTP {status}"),
@@ -139,8 +148,11 @@ impl WeComNotifier {
             reason: "企业微信返回的不是预期的内容".into(),
         })?;
         if reply.errcode != 0 {
-            return Err(NotifyError::Rejected {
-                reason: format!("企业微信拒绝：{} {}", reply.errcode, reply.errmsg),
+            let reason = format!("企业微信拒绝：{} {}", reply.errcode, reply.errmsg);
+            return Err(if TRANSIENT_CODES.contains(&reply.errcode) {
+                NotifyError::Unreachable { reason }
+            } else {
+                NotifyError::Rejected { reason }
             });
         }
         Ok(())
@@ -301,7 +313,7 @@ mod tests {
     }
 
     fn http_failure() -> NotifyError {
-        let wecom = serve_once(500, "oops");
+        let wecom = serve_once(404, "oops");
         notifier(wecom.endpoint).send(&login_lost()).unwrap_err()
     }
 
@@ -326,7 +338,30 @@ mod tests {
     fn http_error_is_failure() {
         let error = http_failure();
         assert!(matches!(error, NotifyError::Rejected { .. }), "{error:?}");
-        assert!(error.to_string().contains("500"), "{error}");
+        assert!(error.to_string().contains("404"), "{error}");
+    }
+
+    /// 企业微信网关 5xx：下一轮再发，不记失败次数
+    #[test]
+    fn server_error_waits_instead_of_counting() {
+        let wecom = serve_once(502, "bad gateway");
+        let error = notifier(wecom.endpoint).send(&login_lost()).unwrap_err();
+        assert!(
+            matches!(error, NotifyError::Unreachable { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// 发得太频繁（每分钟超过 20 条）：等等再发，不记失败次数
+    #[test]
+    fn rate_limit_waits_instead_of_counting() {
+        let wecom = serve_once(200, r#"{"errcode":45009,"errmsg":"api freq out of limit"}"#);
+        let error = notifier(wecom.endpoint).send(&login_lost()).unwrap_err();
+        assert!(
+            matches!(error, NotifyError::Unreachable { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("45009"), "{error}");
     }
 
     #[test]

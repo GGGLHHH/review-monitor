@@ -2,7 +2,7 @@
 //! 微信公众号的模板消息、appsecret、关注者和接收人列表。
 //!
 //! 新增渠道 = 在 rm-adapters 里新写一个 `impl Notifier`，在组合根的渠道工厂（app 的
-//! `channels::build_dispatcher`）里登记；渠道名要写进 `notify.enabled` 的，再登记到
+//! `channels::build_channels`）里登记；渠道名要写进 `notify.enabled` 的，再登记到
 //! [`KNOWN_NOTIFIERS`](crate::config::KNOWN_NOTIFIERS)。
 mod after_failure;
 mod alert;
