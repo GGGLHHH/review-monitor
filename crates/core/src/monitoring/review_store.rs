@@ -11,7 +11,8 @@ use std::str::FromStr;
 /// 行为由 [`review_store_contract`](super::review_store_contract) 里的检查约定。
 pub trait ReviewStore: Send {
     /// 入库；返回本次**新出现**的差评。[`IngestMode::Baseline`] 时只入库、不进发件箱。
-    /// 已存在的评价只刷新「是否已回复」。
+    /// 已存在的评价刷新星级、内容、是否已回复，并按当前规则重新判定差评（顾客可能改了评分）；
+    /// 它变成差评时不在这里进发件箱，由 [`enqueue_alertable`](Self::enqueue_alertable) 按「可提醒」统一补。
     fn ingest(
         &mut self,
         reviews: &[Review],

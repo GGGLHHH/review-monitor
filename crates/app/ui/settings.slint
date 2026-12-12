@@ -155,7 +155,7 @@ export component SettingsPage inherits Rectangle {
                       Stepper { value <=> root.overlap; min: 0; max: 1440; step: 30; unit: "分钟"; } }
                 Row { label: "首次回看"; hint: "第一次运行时查最近多久的评价";
                       Stepper { value <=> root.lookback; min: 1; max: 720; step: 12; unit: "小时"; } }
-                Row { label: "每平台最多翻页"; hint: "每页 20 条";
+                Row { label: "每平台最多翻页"; hint: "每页 20 条；两轮之间新评价多时会自动多翻，最多 50 页";
                       Stepper { value <=> root.max-pages; min: 1; max: 50; step: 1; unit: "页"; } }
                 Row { label: "首次运行也提醒已有差评"; hint: "关闭时，第一次查到的旧差评只入列表、不弹通知";
                       Toggle { checked <=> root.alert-existing; } }

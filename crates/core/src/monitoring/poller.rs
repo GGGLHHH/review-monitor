@@ -25,6 +25,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: u32 = 20;
+/// 到了「每平台最多翻页」但这一页还有没见过的评价时，最多翻到第几页（和设置页里这一项的上限一样）
+const HARD_MAX_PAGES: u32 = 50;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 const API_ALERT_AFTER: u32 = 3;
 const API_ALERT_DEDUPE_MS: i64 = 6 * 3_600_000;
@@ -578,6 +580,11 @@ impl Poller {
                 self.settle_login_lost(now_ms);
                 let rules = self.config.rules();
                 let ids = self.dispatcher.ids();
+                // 这一页里有库里还没有的评价：到了翻页上限也接着翻（见下面）
+                let unseen = parsed
+                    .reviews
+                    .iter()
+                    .any(|review| matches!(self.store.get_review(&review.key), Ok(None)));
                 let State::Running(cycle) = &mut self.state else {
                     return;
                 };
@@ -593,10 +600,17 @@ impl Poller {
                     Err(e) => tracing::error!("入库失败: {}", diagnostics::error_chain(&e)),
                 }
                 self.list_dirty = true;
-                if page * PAGE_SIZE < parsed.total
-                    && page < self.config.poll.max_pages
-                    && !parsed.reviews.is_empty()
-                {
+                let more = page * PAGE_SIZE < parsed.total && !parsed.reviews.is_empty();
+                // 到了「每平台最多翻页」但这一页还有没见过的评价：两轮之间来的新评价多，接着翻。
+                // 不然最旧的那些一直排在翻不到的位置，等滑出回看窗口就永远丢了
+                let next = page < self.config.poll.max_pages || (unseen && page < HARD_MAX_PAGES);
+                if more && unseen && !next {
+                    tracing::warn!(
+                        "{} 新评价超过 {page} 页还没翻完，剩下的这一轮拉不到",
+                        platform.label()
+                    );
+                }
+                if more && next {
                     cycle.steps.push_front(Step::List {
                         platform,
                         store,
@@ -1148,6 +1162,34 @@ mod tests {
         assert!(is_list(&requests[1], Platform::Meituan, 2), "{requests:?}");
         assert!(is_list(&requests[2], Platform::Meituan, 3), "{requests:?}");
         assert!(is_list(&requests[3], Platform::Dianping, 1), "{requests:?}");
+    }
+
+    /// 两次检查之间新评价超过翻页上限（每平台 max_pages × 20 条）：最旧的那些不能丢
+    #[test]
+    fn burst_beyond_page_limit_is_not_lost() {
+        let mut harness = Harness::new();
+        harness.run_cycle();
+        let burst: Vec<Review> = (0..130)
+            .map(|i| {
+                review(
+                    Platform::Meituan,
+                    5000 + i,
+                    1.0,
+                    harness.now_ms - 60_000 - i * 1000,
+                )
+            })
+            .collect();
+        harness.source.add_reviews(burst);
+        for _ in 0..3 {
+            harness.advance(13 * 60);
+            harness.run_cycle();
+        }
+        let stored = harness.store.recent(10_000, ReviewFilter::All).unwrap();
+        let seen = stored
+            .iter()
+            .filter(|stored| (5000..5130).contains(&stored.review.feedback_id))
+            .count();
+        assert_eq!(seen, 130, "一轮拉不完的，后面几轮要补上");
     }
 
     #[test]

@@ -39,6 +39,11 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// 微信表示 access_token 无效、不是最新、已过期的错误码：换新的重试一次
 const STALE_TOKEN_CODES: [i64; 3] = [40001, 40014, 42001];
+/// 微信那边临时的问题：系统繁忙、当天接口额度用完。当连不上处理（下一轮再发、不记失败次数），
+/// 不能重试几次就放弃——放弃了这条差评就再也推不出去
+const TRANSIENT_CODES: [i64; 2] = [-1, 45009];
+/// 只对这一个接收人发不了、重试也没用：没关注（取关了）、openid 不对、没有这个用户
+const RECIPIENT_GONE_CODES: [i64; 3] = [43004, 40003, 46004];
 /// 内存里最多记多少条发到一半的提醒，再多就忘掉最早的
 const MAX_PARTIAL: usize = 100;
 /// 错误文本里凭据被换成它
@@ -188,13 +193,18 @@ enum CallFailure {
     StaleToken(NotifyError),
     /// 微信说模板 ID 不对：重新挑模板再试一次
     BadTemplate(NotifyError),
+    /// 这个接收人永远收不到（取关等）：跳过他，别人照常
+    RecipientGone(NotifyError),
     Other(NotifyError),
 }
 
 impl CallFailure {
     fn into_error(self) -> NotifyError {
         match self {
-            Self::StaleToken(error) | Self::BadTemplate(error) | Self::Other(error) => error,
+            Self::StaleToken(error)
+            | Self::BadTemplate(error)
+            | Self::RecipientGone(error)
+            | Self::Other(error) => error,
         }
     }
 }
@@ -352,13 +362,15 @@ impl WeChatMpNotifier {
     }
 
     /// 发给每个还没收到这条提醒的人。有人被拒就整条算失败（发件箱会重试），
-    /// 已经收到的人记在内存里，重试时跳过；连不上就停下，留到下一轮
+    /// 已经收到的人记在内存里，重试时跳过；连不上就停下，留到下一轮。
+    /// 对某个人永远发不了的（取关、openid 不对）跳过他：别人收到了就算成功，谁都没收到才算失败
     fn deliver(&self, alert: &Alert) -> Result<(), NotifyError> {
         let message = WeChatMpMessage::from_alert(alert);
         let link = review_link(alert);
         let identity = alert.identity();
         let mut delivered = lock_fresh(&self.progress).delivered(&identity);
         let mut rejections: Vec<String> = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
         let mut unreachable = None;
         for open_id in &self.open_ids {
             // 已经收到的人跳过（openid 填重了也只发一次）
@@ -369,17 +381,28 @@ impl WeChatMpNotifier {
                 Ok(()) => {
                     delivered.insert(open_id.clone());
                 }
-                Err(NotifyError::Rejected { reason }) => rejections.push(reason),
-                Err(error @ NotifyError::Unreachable { .. }) => {
-                    unreachable = Some(error);
-                    break;
-                }
+                Err(CallFailure::RecipientGone(
+                    NotifyError::Rejected { reason } | NotifyError::Unreachable { reason },
+                )) => gone.push(reason),
+                Err(failure) => match failure.into_error() {
+                    NotifyError::Rejected { reason } => rejections.push(reason),
+                    error @ NotifyError::Unreachable { .. } => {
+                        unreachable = Some(error);
+                        break;
+                    }
+                },
             }
         }
         let mut progress = lock_fresh(&self.progress);
         if let Some(error) = unreachable {
             progress.remember(&identity, delivered);
             return Err(error);
+        }
+        // 永远发不了的人：别人都收到了就跳过他；不然一起算失败（谁都没收到时设置页的测试按钮要看到原因）
+        if rejections.is_empty() && !gone.is_empty() && !delivered.is_empty() {
+            tracing::warn!("{} 个接收人发不了，已跳过：{}", gone.len(), gone[0]);
+        } else {
+            rejections.append(&mut gone);
         }
         let Some(first) = rejections.first() else {
             progress.forget(&identity);
@@ -404,21 +427,20 @@ impl WeChatMpNotifier {
         open_id: &str,
         message: &WeChatMpMessage,
         link: Option<&str>,
-    ) -> Result<(), NotifyError> {
-        let template_id = self.template_id()?;
+    ) -> Result<(), CallFailure> {
+        let template_id = self.template_id().map_err(CallFailure::Other)?;
         let sent = self.call_with_token(|token| {
             self.post_template(token, &template_id, open_id, message, link)
         });
         match sent {
-            Ok(()) => Ok(()),
             Err(CallFailure::BadTemplate(_)) => {
                 *lock_fresh(&self.template) = None;
-                let template_id = self.template_id()?;
-                self.with_fresh_token(|token| {
+                let template_id = self.template_id().map_err(CallFailure::Other)?;
+                self.call_with_token(|token| {
                     self.post_template(token, &template_id, open_id, message, link)
                 })
             }
-            Err(failure) => Err(failure.into_error()),
+            other => other,
         }
     }
 
@@ -493,15 +515,25 @@ impl WeChatMpNotifier {
 
     /// 微信回了 errcode：token 失效的单独标出来（要换新的重试）
     fn call_failure(&self, code: i64, errmsg: &str, token: &str) -> CallFailure {
-        let error = NotifyError::Rejected {
-            reason: self.api_error(code, errmsg, &[token]),
-        };
+        let error = self.refusal(code, errmsg, &[token]);
         if STALE_TOKEN_CODES.contains(&code) {
             CallFailure::StaleToken(error)
         } else if code == BAD_TEMPLATE_CODE {
             CallFailure::BadTemplate(error)
+        } else if RECIPIENT_GONE_CODES.contains(&code) {
+            CallFailure::RecipientGone(error)
         } else {
             CallFailure::Other(error)
+        }
+    }
+
+    /// 微信回了 errcode：临时的问题当连不上（留到下一轮再发），别的算拒绝
+    fn refusal(&self, code: i64, errmsg: &str, tokens: &[&str]) -> NotifyError {
+        let reason = self.api_error(code, errmsg, tokens);
+        if TRANSIENT_CODES.contains(&code) {
+            NotifyError::Unreachable { reason }
+        } else {
+            NotifyError::Rejected { reason }
         }
     }
 
@@ -530,9 +562,7 @@ impl WeChatMpNotifier {
         let text = reply_text(outcome)?;
         let reply: TokenReply = serde_json::from_str(&text).map_err(|_| unexpected_reply())?;
         if reply.errcode != 0 || reply.access_token.is_empty() {
-            return Err(NotifyError::Rejected {
-                reason: self.api_error(reply.errcode, &reply.errmsg, &[]),
-            });
+            return Err(self.refusal(reply.errcode, &reply.errmsg, &[]));
         }
         let lifetime = Duration::from_secs(reply.expires_in);
         Ok(CachedToken {
@@ -620,7 +650,7 @@ fn errcode_hint(code: i64) -> Option<&'static str> {
         43004 => "接收人没有关注测试号，请让他用微信扫测试号页面上的二维码关注",
         40037 => "模板不存在（可能在测试号里删了），换用别的模板也没成功",
         47003 => "模板字段对不上，请照抄设置页里的模板内容新建模板",
-        45009 => "今天调用接口的次数用完了，明天再试",
+        45009 => "今天调用接口的次数用完了，额度恢复后会自动补发",
         48001 => "这个公众号没有拉关注者列表的接口权限：测试号有；正式的订阅号要微信认证后才有",
         46004 => "微信说没有这个用户",
         _ => return None,
@@ -672,6 +702,12 @@ fn reply_text(outcome: Result<Response<Body>, ureq::Error>) -> Result<String, No
         }
     };
     let status = response.status().as_u16();
+    if status >= 500 {
+        // 微信那边的网关、服务临时出错：留到下一轮再发，不记失败次数
+        return Err(NotifyError::Unreachable {
+            reason: format!("微信返回 HTTP {status}，稍后自动重试"),
+        });
+    }
     if status != 200 {
         return Err(NotifyError::Rejected {
             reason: format!("微信返回 HTTP {status}"),
@@ -1055,7 +1091,7 @@ mod tests {
             if received.touser() == BOB {
                 bob_tries += 1;
                 if bob_tries == 1 {
-                    return errcode(43004, "require subscribe");
+                    return errcode(45015, "response out of time limit");
                 }
             }
             ok()
@@ -1064,7 +1100,7 @@ mod tests {
         let alert = Alert::from_review(&review());
         let error = notifier.send(&alert).unwrap_err();
         assert!(matches!(error, NotifyError::Rejected { .. }), "{error:?}");
-        assert!(error.to_string().contains("43004"), "{error}");
+        assert!(error.to_string().contains("45015"), "{error}");
         assert_eq!(fake.drain().len(), 3);
 
         assert_eq!(notifier.send(&alert), Ok(()), "重试");
@@ -1095,8 +1131,76 @@ mod tests {
         assert!(error.to_string().contains("关注"), "{error}");
     }
 
+    /// 只回 token，发送一律回给定的应答
+    fn sending_replies(reply: (u16, String)) -> FakeWeChat {
+        FakeWeChat::serve(move |received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else {
+                reply.clone()
+            }
+        })
+    }
+
+    /// 微信系统繁忙（-1）是对方临时的问题：当连不上处理（下一轮再发、不记失败次数），不能耗光重试被放弃
+    #[test]
+    fn system_busy_waits_instead_of_counting() {
+        let fake = sending_replies(errcode(-1, "system error"));
+        let error = notifier(&fake, &[ALICE])
+            .send(&Alert::from_review(&review()))
+            .unwrap_err();
+        assert!(
+            matches!(error, NotifyError::Unreachable { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// 微信网关 5xx 同上
+    #[test]
+    fn server_error_waits_instead_of_counting() {
+        let fake = sending_replies((502, "bad gateway".into()));
+        let error = notifier(&fake, &[ALICE])
+            .send(&Alert::from_review(&review()))
+            .unwrap_err();
+        assert!(
+            matches!(error, NotifyError::Unreachable { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// 当天接口额度用完（45009）：等额度恢复再发，不能放弃
+    #[test]
+    fn quota_exhausted_waits_instead_of_counting() {
+        let fake = sending_replies(errcode(45009, "reach max api daily quota limit"));
+        let error = notifier(&fake, &[ALICE])
+            .send(&Alert::from_review(&review()))
+            .unwrap_err();
+        assert!(
+            matches!(error, NotifyError::Unreachable { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// 多个接收人里有人取关（43004）：其他人照常收到，这条算发成功，不能因为他重试到放弃
+    #[test]
+    fn unfollowed_recipient_does_not_fail_the_alert() {
+        let fake = FakeWeChat::serve(|received| {
+            if received.is_token() {
+                token("TOKEN-1", 7200)
+            } else if received.touser() == BOB {
+                errcode(43004, "require subscribe")
+            } else {
+                ok()
+            }
+        });
+        assert_eq!(
+            notifier(&fake, &[ALICE, BOB]).send(&Alert::from_review(&review())),
+            Ok(())
+        );
+    }
+
     fn http_failure() -> NotifyError {
-        let fake = FakeWeChat::serve(|_| (500, "oops".into()));
+        let fake = FakeWeChat::serve(|_| (404, "oops".into()));
         notifier(&fake, &[ALICE]).send(&login_lost()).unwrap_err()
     }
 
@@ -1115,7 +1219,7 @@ mod tests {
     fn http_error_is_rejected() {
         let error = http_failure();
         assert!(matches!(error, NotifyError::Rejected { .. }), "{error:?}");
-        assert!(error.to_string().contains("500"), "{error}");
+        assert!(error.to_string().contains("404"), "{error}");
     }
 
     #[test]
@@ -1378,7 +1482,7 @@ mod tests {
             } else if received.is_followers() {
                 followers_page(&[ALICE, BOB], 2, BOB)
             } else if received.query("openid").as_deref() == Some(ALICE) {
-                errcode(45009, "api freq out of limit")
+                errcode(40003, "invalid openid")
             } else {
                 user_info(BOB, 1, SUBSCRIBED_AT)
             }

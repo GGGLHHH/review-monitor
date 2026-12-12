@@ -26,6 +26,8 @@ pub enum ChannelWarning {
     WeComWebhookUnreadable,
     /// 微信公众号开着，appsecret 读不出来（同上）
     WeChatMpSecretUnreadable,
+    /// 微信公众号开着，但没有人打开「接收提醒」
+    NoWeChatMpReceivers,
 }
 
 impl ChannelWarning {
@@ -38,6 +40,9 @@ impl ChannelWarning {
             }
             Self::WeChatMpSecretUnreadable => {
                 "微信公众号提醒已开启，但 appsecret 读不出来，请到设置里重新填写后保存。"
+            }
+            Self::NoWeChatMpReceivers => {
+                "微信公众号提醒已开启，但没有人打开「接收提醒」，暂不推送微信；有人打开后会补推列表里的差评。"
             }
         }
     }
@@ -72,7 +77,14 @@ pub fn build_channels(config: &Config, secrets: &SavedSecrets) -> Channels {
     let wechat_mp = &config.notify.wechat_mp;
     if wechat_mp.enabled {
         if let Some(secret) = &secrets.wechat_mp_secret {
-            notifiers.push(Box::new(WeChatMpNotifier::new(wechat_mp, secret)));
+            if wechat_mp.receiving_open_ids().is_empty() {
+                // 发给 0 个人也会被记成「已发」，之后有人打开接收提醒也补不回来：先不当渠道，
+                // 有人收了再加上（加上后 enqueue_alertable 会补推列表里的差评）
+                tracing::warn!("微信公众号提醒已开启，但没有人打开接收提醒，暂不推送微信");
+                warnings.push(ChannelWarning::NoWeChatMpReceivers);
+            } else {
+                notifiers.push(Box::new(WeChatMpNotifier::new(wechat_mp, secret)));
+            }
         } else {
             tracing::warn!("微信公众号提醒已开启，但没有可用的 appsecret，已跳过");
             warnings.push(ChannelWarning::WeChatMpSecretUnreadable);
@@ -207,6 +219,18 @@ mod tests {
                 .ids(),
             ["toast"]
         );
+    }
+
+    /// 微信开着但一个接收人都没开：不算一个渠道。否则评价会被标成「已发」却谁也没收到，之后再开人也补不回来
+    #[test]
+    fn wechat_mp_without_receivers_is_not_a_channel() {
+        let mut config = wechat_mp_on();
+        for recipient in &mut config.notify.wechat_mp.recipients {
+            recipient.enabled = false;
+        }
+        let channels = build_channels(&config, &with_wechat_mp_secret());
+        assert_eq!(channels.dispatcher.ids(), ["toast"]);
+        assert_eq!(channels.warnings, [ChannelWarning::NoWeChatMpReceivers]);
     }
 
     #[test]

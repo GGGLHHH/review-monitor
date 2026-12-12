@@ -169,7 +169,11 @@ impl ReviewStore for InMemoryReviewStore {
         let mut fresh = Vec::new();
         for review in reviews {
             if let Some(stored) = data.reviews.get_mut(&review.key) {
+                // 和 SQLite 版一样：刷新回复状态、星级、内容，按当前规则重新判定
                 stored.review.replied = review.replied;
+                stored.review.star = review.star;
+                stored.review.content.clone_from(&review.content);
+                stored.is_bad = rules.is_bad(&stored.review);
                 continue;
             }
             let is_bad = rules.is_bad(review);
@@ -476,6 +480,11 @@ mod tests {
         review_store_contract::enqueue_alertable_backfills_current_bad(
             &mut InMemoryReviewStore::default(),
         );
+    }
+
+    #[test]
+    fn rescored_review_is_reevaluated() {
+        review_store_contract::rescored_review_is_reevaluated(&mut InMemoryReviewStore::default());
     }
 
     #[test]

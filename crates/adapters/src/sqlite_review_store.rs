@@ -240,10 +240,12 @@ impl ReviewStore for SqliteReviewStore {
                         bad, alertable, now_ms],
             ).map_err(backend)?;
             if inserted == 0 {
+                // 已有的评价：顾客可能改了评分、补了内容，回复状态也会变。刷新它们并按当前规则重新判定，
+                // 变成差评的由 enqueue_alertable 按「可提醒」补进发件箱
                 transaction
                     .execute(
-                        "UPDATE reviews SET replied=?2 WHERE key=?1",
-                        params![review.key, review.replied],
+                        "UPDATE reviews SET replied=?2, star=?3, content=?4, is_bad=?5 WHERE key=?1",
+                        params![review.key, review.replied, review.star, review.content, bad],
                     )
                     .map_err(backend)?;
                 continue;
@@ -615,6 +617,13 @@ mod tests {
     #[test]
     fn enqueue_alertable_backfills_current_bad() {
         review_store_contract::enqueue_alertable_backfills_current_bad(
+            &mut SqliteReviewStore::open_in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn rescored_review_is_reevaluated() {
+        review_store_contract::rescored_review_is_reevaluated(
             &mut SqliteReviewStore::open_in_memory().unwrap(),
         );
     }

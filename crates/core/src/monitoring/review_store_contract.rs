@@ -240,7 +240,7 @@ pub fn outbox_rows_per_notifier(store: &mut dyn ReviewStore) {
     );
 }
 
-/// 已有的评价再入库只刷新「是否已回复」，已读状态和未读计数不受影响。
+/// 已有的评价再入库会刷新「是否已回复」，已读状态和未读计数不受影响。
 ///
 /// # Panics
 ///
@@ -402,6 +402,46 @@ pub fn enqueue_alertable_after_reclassify(store: &mut dyn ReviewStore) {
     let due = store.due_outbox(NOW).expect("取发件箱");
     assert_eq!(due.len(), 1, "发件箱里只有那条 4★");
     assert_eq!(due[0].review_key.as_str(), "mt:1", "补的就是那条 4★");
+}
+
+/// 顾客改了评分（同一条评价再拉到时星级变了）：按新星级重新判定，变成差评的要能推出去。
+///
+/// # Panics
+///
+/// 实现不符合契约时。
+pub fn rescored_review_is_reevaluated(store: &mut dyn ReviewStore) {
+    let mut rescored = review(Platform::Meituan, 1, 5.0);
+    store
+        .ingest(
+            &[rescored.clone()],
+            &rules(),
+            &["toast"],
+            IngestMode::Alert,
+            NOW,
+        )
+        .expect("入库");
+    assert!(
+        store.due_outbox(NOW).expect("取发件箱").is_empty(),
+        "5★ 不是差评"
+    );
+    rescored.star = 1.0;
+    store
+        .ingest(&[rescored], &rules(), &["toast"], IngestMode::Alert, NOW)
+        .expect("再次入库");
+    assert_eq!(
+        store
+            .recent(10, ReviewFilter::BadOnly)
+            .expect("取列表")
+            .len(),
+        1,
+        "改成 1★ 后列表里算差评"
+    );
+    store.enqueue_alertable(&["toast"], NOW).expect("补发件箱");
+    assert_eq!(
+        store.due_outbox(NOW).expect("取发件箱").len(),
+        1,
+        "改分后成了差评，要推"
+    );
 }
 
 /// 不存在的发件项：查状态、记失败、标已发都报 [`StoreError::OutboxItemMissing`]。
