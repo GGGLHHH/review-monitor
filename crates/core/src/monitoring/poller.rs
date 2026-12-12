@@ -16,7 +16,7 @@ use super::secret_store::SecretStore;
 use super::store_id::StoreId;
 use crate::config::Config;
 use crate::diagnostics;
-use crate::notify::{Alert, AlertKind, Dispatcher};
+use crate::notify::{Alert, AlertKind, DeliveryRunner, Dispatcher, InlineRunner};
 use crate::reviews::{Platform, TimeRange};
 use chrono::{DateTime, Local, TimeZone};
 use rand::rngs::StdRng;
@@ -110,6 +110,12 @@ pub struct Poller {
     /// 请求编号的计数器
     request_counter: u64,
     last_flush: Instant,
+    /// 谁来发：默认就在 pump 的线程上发，电脑版换成后台线程（[`Self::set_delivery_runner`]）
+    runner: Box<dyn DeliveryRunner>,
+    /// 有一批交给 runner 了，还没取回结果
+    delivering: bool,
+    /// 要发：上一批还在路上、或者刚入队了系统消息。下一拍就发
+    flush_requested: bool,
     credentials: Credentials,
     /// 上次交来新 cookie 的时间（掉线探测据此决定快慢）
     credentials_at: Option<Instant>,
@@ -162,6 +168,9 @@ impl Poller {
             failures: 0,
             request_counter: 0,
             last_flush: now,
+            runner: Box::new(InlineRunner::default()),
+            delivering: false,
+            flush_requested: false,
             credentials,
             credentials_at: None,
             status: Status {
@@ -306,6 +315,11 @@ impl Poller {
         }
     }
 
+    /// 换掉「发」这一步的执行者（启动时调一次）：电脑版放到后台线程上发，界面不卡
+    pub fn set_delivery_runner(&mut self, runner: Box<dyn DeliveryRunner>) {
+        self.runner = runner;
+    }
+
     /// 宿主在主循环里定时调：先处理已经回来的回音，再看要不要发下一个请求（到点开新一轮、超时、掉线探测）
     pub fn pump(&mut self, source: &dyn ReviewSource, now: Instant, now_ms: i64) {
         for reply in source.drain() {
@@ -330,7 +344,8 @@ impl Poller {
     }
 
     fn tick(&mut self, source: &dyn ReviewSource, now: Instant, now_ms: i64) {
-        if now.duration_since(self.last_flush) >= FLUSH_EVERY {
+        self.collect_delivery(now_ms);
+        if self.flush_requested || now.duration_since(self.last_flush) >= FLUSH_EVERY {
             self.flush(now, now_ms);
         }
         match &mut self.state {
@@ -671,7 +686,7 @@ impl Poller {
                     "差评监控：检查连续失败",
                     format!("{detail}。接口可能有变化，请打开程序看看。"),
                 );
-                self.dispatcher.system(self.store.as_mut(), &alert, now_ms);
+                self.raise(&alert, now_ms);
             }
         }
         self.schedule_next(
@@ -728,7 +743,7 @@ impl Poller {
                 "差评监控：需要重新登录",
                 "后台登录已失效，监控已暂停。请打开程序登录。",
             );
-            self.dispatcher.system(self.store.as_mut(), &alert, now_ms);
+            self.raise(&alert, now_ms);
         }
     }
 
@@ -761,7 +776,7 @@ impl Poller {
                 "差评监控：已恢复",
                 "登录成功，监控已恢复，正在补查掉线期间的评价。",
             );
-            self.dispatcher.system(self.store.as_mut(), &alert, now_ms);
+            self.raise(&alert, now_ms);
         }
     }
 
@@ -769,13 +784,48 @@ impl Poller {
         self.last_flush = now;
         // 「出现在列表里的差评都要推」：每轮把当前仍是差评、可提醒的评价补进发件箱，
         // 再统一发。改了阈值、开了渠道都靠这一步补齐，和列表用同一套判断。
+        self.collect_delivery(now_ms);
+        if self.delivering {
+            // 上一批还在路上：等它回来再发，发件箱的同一项不能同时发两次
+            self.flush_requested = true;
+            return;
+        }
+        self.flush_requested = false;
         let ids = self.dispatcher.ids();
         if let Err(e) = self.store.enqueue_alertable(&ids, now_ms) {
             tracing::error!("补发件箱出错: {}", diagnostics::error_chain(&e));
         }
-        if let Err(e) = self.dispatcher.flush(self.store.as_mut(), now_ms) {
-            tracing::error!("推送出错: {}", diagnostics::error_chain(&e));
+        match self.dispatcher.plan(self.store.as_mut(), now_ms) {
+            Ok(delivery) if delivery.is_empty() => {}
+            Ok(delivery) => {
+                self.delivering = true;
+                self.runner.submit(delivery);
+                // 就地发的 runner 这时已经发完了
+                self.collect_delivery(now_ms);
+            }
+            Err(e) => tracing::error!("推送出错: {}", diagnostics::error_chain(&e)),
         }
+    }
+
+    /// runner 发完了就把结果记回发件箱
+    fn collect_delivery(&mut self, now_ms: i64) {
+        if !self.delivering {
+            return;
+        }
+        let Some(results) = self.runner.collect() else {
+            return;
+        };
+        self.delivering = false;
+        if let Err(e) = results.apply(self.store.as_mut(), now_ms) {
+            tracing::error!("记推送结果出错: {}", diagnostics::error_chain(&e));
+        }
+    }
+
+    /// 系统消息给每个渠道入队，这一拍就发
+    fn raise(&mut self, alert: &Alert, now_ms: i64) {
+        self.dispatcher
+            .enqueue_system(self.store.as_mut(), alert, now_ms);
+        self.flush_requested = true;
     }
 }
 
@@ -786,7 +836,7 @@ mod tests {
         CookieUpdate, InMemoryReviewSource, InMemoryReviewStore, InMemorySecretStore, ReviewFilter,
         SecretStore, SourceError, SubmittedRequest, UnexpectedReason,
     };
-    use crate::notify::{Notifier, NotifyError};
+    use crate::notify::{Delivery, DeliveryResults, Notifier, NotifyError};
     use crate::reviews::{Review, ReviewKey};
     use std::collections::BTreeMap;
 
@@ -1190,6 +1240,74 @@ mod tests {
             .filter(|stored| (5000..5130).contains(&stored.review.feedback_id))
             .count();
         assert_eq!(seen, 130, "一轮拉不完的，后面几轮要补上");
+    }
+
+    /// 发送交给别的线程、由测试决定什么时候发完的 runner
+    #[derive(Clone, Default)]
+    struct ManualRunner(Arc<Mutex<ManualState>>);
+
+    #[derive(Default)]
+    struct ManualState {
+        waiting: Option<Delivery>,
+        done: Option<DeliveryResults>,
+        submitted: u32,
+    }
+
+    impl ManualRunner {
+        /// 把交来的那批发出去（结果等 Poller 下一拍来取）
+        fn finish(&self) {
+            let mut state = self.0.lock().unwrap();
+            if let Some(delivery) = state.waiting.take() {
+                state.done = Some(delivery.run());
+            }
+        }
+
+        fn submitted(&self) -> u32 {
+            self.0.lock().unwrap().submitted
+        }
+    }
+
+    impl DeliveryRunner for ManualRunner {
+        fn submit(&mut self, delivery: Delivery) {
+            let mut state = self.0.lock().unwrap();
+            state.submitted += 1;
+            state.waiting = Some(delivery);
+        }
+
+        fn collect(&mut self) -> Option<DeliveryResults> {
+            self.0.lock().unwrap().done.take()
+        }
+    }
+
+    /// 发送在别的线程上：交出去以后轮询照常，上一批没回来不交新的，结果回来才记成已发
+    #[test]
+    fn background_delivery_is_recorded_when_it_comes_back() {
+        let mut harness = Harness::new();
+        harness.run_cycle();
+        let runner = ManualRunner::default();
+        harness.poller.set_delivery_runner(Box::new(runner.clone()));
+        let fresh = review(Platform::Dianping, 99, 1.0, harness.now_ms - 60_000);
+        harness.source.add_reviews(vec![fresh]);
+        harness.advance(13 * 60);
+        harness.run_cycle();
+        assert_eq!(runner.submitted(), 1, "这一轮的新差评交出去了");
+        assert!(harness.titles().is_empty(), "还没发");
+        harness.advance(70);
+        harness.advance(70);
+        assert_eq!(runner.submitted(), 1, "上一批没回来，不再交");
+        runner.finish();
+        assert_eq!(harness.titles(), vec!["点评 1★ 新差评".to_string()]);
+        assert_eq!(
+            harness.store.due_outbox(i64::MAX).unwrap().len(),
+            1,
+            "结果交回来之前发件箱里还是待发"
+        );
+        harness.advance(1);
+        assert!(
+            harness.store.due_outbox(i64::MAX).unwrap().is_empty(),
+            "下一拍取回结果，记成已发"
+        );
+        assert_eq!(runner.submitted(), 1, "没有剩下要发的，不再交");
     }
 
     #[test]

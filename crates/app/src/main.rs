@@ -3,6 +3,7 @@
 
 mod activation;
 mod channels;
+mod delivery;
 mod harvest;
 mod paths;
 mod read_filter;
@@ -13,6 +14,7 @@ mod wechat_mp_account;
 
 use channels::{ChannelWarning, SavedSecrets};
 use chrono::Local;
+use delivery::BackgroundRunner;
 use paths::Paths;
 use read_filter::ReadFilter;
 use rm_adapters::meituan::MeituanClient;
@@ -151,6 +153,10 @@ fn run() -> anyhow::Result<()> {
         channels.dispatcher,
         Instant::now(),
     )));
+    // 推送要联网，放到后台线程上发，界面不卡
+    poller
+        .borrow_mut()
+        .set_delivery_runner(Box::new(BackgroundRunner::spawn()));
     let ui = AppWindow::new()?;
     ui.set_wechat_mp_template_text(WECHAT_MP_TEMPLATE.into());
     settings_to_ui(&ui, &config);

@@ -36,7 +36,7 @@ const BAD_TEMPLATE_CODE: i64 = 40037;
 const NO_TEMPLATE: &str = "测试号里没有字段对得上的模板：请在测试号页面「模板消息接口」里新增模板，内容照抄设置页里的模板内容";
 /// 关注者列表最多翻几页：微信要是一直给同一个 next_openid，也不会转不出来
 const MAX_FOLLOWER_PAGES: usize = 100;
-/// 发送是同步的（主线程上）：网络坏时每个请求最多卡这么久
+/// 一个请求最多等这么久（电脑版在推送线程上发，不卡界面）
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// access_token 到期前这么久就换新的
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);

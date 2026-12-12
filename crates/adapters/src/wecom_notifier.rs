@@ -8,7 +8,7 @@ use std::time::Duration;
 use ureq::Agent;
 use ureq::config::Config;
 
-/// 发送是同步的（主线程上）：网络坏时每条最多卡这么久
+/// 一条最多等这么久（电脑版在推送线程上发，不卡界面）
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// 企业微信表示「@ 所有人」的写法
 const WECOM_MENTION_ALL: &str = "@all";

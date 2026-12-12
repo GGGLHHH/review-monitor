@@ -18,7 +18,9 @@ mod wechat_mp_template;
 
 pub use after_failure::{AfterFailure, MAX_ATTEMPTS};
 pub use alert::{Alert, AlertKind, UnknownAlertKind};
-pub use dispatcher::{Dispatcher, FlushReport};
+pub use dispatcher::{
+    Delivery, DeliveryResults, DeliveryRunner, Dispatcher, FlushReport, InlineRunner,
+};
 pub use message_template::{
     DEFAULT_TEMPLATE, InvalidTemplate, MessageTemplate, PLACEHOLDERS, TEMPLATE_MAX_BYTES,
     WECOM_TEXT_MAX_BYTES,
