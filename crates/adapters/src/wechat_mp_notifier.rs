@@ -47,6 +47,9 @@ const STALE_TOKEN_CODES: [i64; 3] = [40001, 40014, 42001];
 const TRANSIENT_CODES: [i64; 2] = [-1, 45009];
 /// 只对这一个接收人发不了、重试也没用：没关注（取关了）、openid 不对、没有这个用户
 const RECIPIENT_GONE_CODES: [i64; 3] = [43004, 40003, 46004];
+/// 配置不对：appID、appsecret、IP 白名单、模板不存在、模板字段对不上、没有接口权限。修好之前每条都会失败：
+/// 不记失败次数、暂停这个渠道并在主界面提示，修好后积压的自动补发（记次数的话会被放弃，修好也补不回来）
+const CONFIG_CODES: [i64; 6] = [40013, 40125, 40164, 40037, 47003, 48001];
 /// 内存里最多记多少条发到一半的提醒，再多就忘掉最早的
 const MAX_PARTIAL: usize = 100;
 /// 错误文本里凭据被换成它
@@ -334,7 +337,11 @@ impl WeChatMpNotifier {
                         subscribed_at: None,
                     });
                 }
-                Err(error @ NotifyError::Unreachable { .. }) => return Err(error),
+                Err(
+                    error @ (NotifyError::Unreachable { .. } | NotifyError::Misconfigured { .. }),
+                ) => {
+                    return Err(error);
+                }
             }
         }
         tracing::debug!(
@@ -420,11 +427,14 @@ impl WeChatMpNotifier {
                     delivered.insert(open_id.clone());
                 }
                 Err(CallFailure::RecipientGone(
-                    NotifyError::Rejected { reason } | NotifyError::Unreachable { reason },
+                    NotifyError::Rejected { reason }
+                    | NotifyError::Unreachable { reason }
+                    | NotifyError::Misconfigured { reason },
                 )) => gone.push(reason),
                 Err(failure) => match failure.into_error() {
                     NotifyError::Rejected { reason } => rejections.push(reason),
-                    error @ NotifyError::Unreachable { .. } => {
+                    error @ (NotifyError::Unreachable { .. }
+                    | NotifyError::Misconfigured { .. }) => {
                         unreachable = Some(error);
                         break;
                     }
@@ -495,7 +505,7 @@ impl WeChatMpNotifier {
         }
         let templates = self.templates()?;
         let Some(picked) = WeChatMpTemplate::pick(&templates) else {
-            return Err(NotifyError::Rejected {
+            return Err(NotifyError::Misconfigured {
                 reason: NO_TEMPLATE.into(),
             });
         };
@@ -573,6 +583,8 @@ impl WeChatMpNotifier {
         let reason = self.api_error(code, errmsg, tokens);
         if TRANSIENT_CODES.contains(&code) {
             NotifyError::Unreachable { reason }
+        } else if CONFIG_CODES.contains(&code) {
+            NotifyError::Misconfigured { reason }
         } else {
             NotifyError::Rejected { reason }
         }
@@ -691,8 +703,10 @@ fn errcode_hint(code: i64) -> Option<&'static str> {
         40001 | 40014 | 42001 => {
             "access_token 无效或已过期；一直这样的话请核对 appsecret 有没有重置过"
         }
-        40013 => "appID 不对，请到测试号页面复制「appID」",
-        40125 => "appsecret 不对，请到测试号页面复制「appsecret」（重置过要重新填）",
+        40013 => "程序里写死的测试号 appID 不对，需要换上正确的 appID 重新打包程序",
+        40125 => {
+            "程序里写死的测试号 appsecret 不对（可能在测试号页面被重置过），需要换上新的 appsecret 重新打包程序"
+        }
         40164 => {
             "调用接口的 IP 不在白名单：测试号一般没有白名单，请核对填的是不是测试号的 appID / appsecret；正式公众号要在「基本配置 → IP 白名单」里加上本机的公网 IP"
         }
@@ -1211,10 +1225,13 @@ mod tests {
     }
 
     #[test]
-    fn errcode_is_rejected_with_hint() {
+    fn errcode_has_hint_and_config_errors_pause() {
         let fake = FakeWeChat::serve(|_| errcode(40164, "invalid ip 1.2.3.4, not in whitelist"));
         let error = notifier(&fake, &[ALICE]).send(&login_lost()).unwrap_err();
-        assert!(matches!(error, NotifyError::Rejected { .. }), "{error:?}");
+        assert!(
+            matches!(error, NotifyError::Misconfigured { .. }),
+            "IP 白名单是配置问题：{error:?}"
+        );
         assert!(error.to_string().contains("40164"), "{error}");
         assert!(error.to_string().contains("白名单"), "{error}");
 
@@ -1294,6 +1311,19 @@ mod tests {
         assert_eq!(
             notifier(&fake, &[ALICE, BOB]).send(&Alert::from_review(&review())),
             Ok(())
+        );
+    }
+
+    /// appsecret 不对（测试号页面重置过）：配置问题，暂停这个渠道、提示怎么办，不算一次失败
+    #[test]
+    fn bad_appsecret_pauses_channel() {
+        let fake = FakeWeChat::serve(|_| errcode(40125, "invalid appsecret"));
+        let error = notifier(&fake, &[ALICE])
+            .send(&Alert::from_review(&review()))
+            .unwrap_err();
+        assert!(
+            matches!(&error, NotifyError::Misconfigured { reason } if reason.contains("appsecret")),
+            "{error:?}"
         );
     }
 
@@ -1533,7 +1563,10 @@ mod tests {
             }
         });
         let error = notifier(&fake, &[]).followers().unwrap_err();
-        assert!(matches!(error, NotifyError::Rejected { .. }), "{error:?}");
+        assert!(
+            matches!(error, NotifyError::Misconfigured { .. }),
+            "没有接口权限是配置问题：{error:?}"
+        );
         let text = error.to_string();
         assert!(text.contains("48001") && text.contains("权限"), "{text}");
         assert!(
@@ -1731,7 +1764,7 @@ mod tests {
             .send(&login_lost())
             .unwrap_err();
         assert!(
-            matches!(&error, NotifyError::Rejected { reason } if reason.contains("新增模板")),
+            matches!(&error, NotifyError::Misconfigured { reason } if reason.contains("新增模板")),
             "{error:?}"
         );
         assert!(

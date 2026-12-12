@@ -15,6 +15,8 @@ const WECOM_MENTION_ALL: &str = "@all";
 /// 企业微信那边临时的问题：系统繁忙、发得太频繁（一个机器人每分钟最多 20 条，补推一多就会碰上）。
 /// 当连不上处理：下一轮再发、不记失败次数
 const TRANSIENT_CODES: [i64; 2] = [-1, 45009];
+/// 机器人地址失效了（机器人被移出群或删掉了）：配置问题，不记失败次数、暂停并提示，换了地址后积压的自动补发
+const DEAD_WEBHOOK_CODE: i64 = 93000;
 
 /// 企业微信群提醒渠道。不 derive Debug：里面有完整的机器人地址
 pub struct WeComNotifier {
@@ -151,6 +153,12 @@ impl WeComNotifier {
             let reason = format!("企业微信拒绝：{} {}", reply.errcode, reply.errmsg);
             return Err(if TRANSIENT_CODES.contains(&reply.errcode) {
                 NotifyError::Unreachable { reason }
+            } else if reply.errcode == DEAD_WEBHOOK_CODE {
+                NotifyError::Misconfigured {
+                    reason: format!(
+                        "{reason}（机器人地址失效了，机器人可能被移出群或删除了，请到设置里换一个机器人地址）"
+                    ),
+                }
             } else {
                 NotifyError::Rejected { reason }
             });
@@ -308,7 +316,7 @@ mod tests {
     }
 
     fn errcode_failure() -> NotifyError {
-        let wecom = serve_once(200, r#"{"errcode":93000,"errmsg":"invalid webhook url"}"#);
+        let wecom = serve_once(200, r#"{"errcode":40008,"errmsg":"invalid message type"}"#);
         notifier(wecom.endpoint).send(&login_lost()).unwrap_err()
     }
 
@@ -331,7 +339,7 @@ mod tests {
     fn errcode_is_failure() {
         let error = errcode_failure();
         assert!(matches!(error, NotifyError::Rejected { .. }), "{error:?}");
-        assert!(error.to_string().contains("93000"), "{error}");
+        assert!(error.to_string().contains("40008"), "{error}");
     }
 
     #[test]
@@ -339,6 +347,17 @@ mod tests {
         let error = http_failure();
         assert!(matches!(error, NotifyError::Rejected { .. }), "{error:?}");
         assert!(error.to_string().contains("404"), "{error}");
+    }
+
+    /// 机器人被删了：配置问题，暂停并提示换地址，不算一次失败
+    #[test]
+    fn dead_webhook_pauses_channel() {
+        let wecom = serve_once(200, r#"{"errcode":93000,"errmsg":"invalid webhook url"}"#);
+        let error = notifier(wecom.endpoint).send(&login_lost()).unwrap_err();
+        assert!(
+            matches!(&error, NotifyError::Misconfigured { reason } if reason.contains("机器人地址")),
+            "{error:?}"
+        );
     }
 
     /// 企业微信网关 5xx：下一轮再发，不记失败次数

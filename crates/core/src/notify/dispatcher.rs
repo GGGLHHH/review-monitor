@@ -6,6 +6,8 @@
 //!
 //! 渠道连不上（[`NotifyError::Unreachable`]：断网、超时、对方临时出错）时，同一批里这个渠道剩下的项都先不发，
 //! 也不记失败次数，留到下一轮：每条都等一次超时太慢，断网也不该把重试次数耗光。
+//! 渠道配置不对（[`NotifyError::Misconfigured`]）也一样暂停、不记次数，另外把原因交给宿主显示
+//! （[`DeliveryResults::channel_health`]），修好后积压的自动补发。
 use super::alert::Alert;
 use super::notifier::{Notifier, NotifyError};
 use crate::diagnostics;
@@ -86,6 +88,17 @@ enum Attempt {
     Failed(NotifyError),
     /// 渠道连不上：这一批不再试它，不记次数
     Deferred,
+    /// 渠道配置不对：同上，另外记下原因给人看
+    Paused(String),
+}
+
+/// 一批发完后看得出来的渠道状况
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelHealth {
+    /// 配置不对，暂停了；原因给人看
+    Misconfigured(String),
+    /// 发出去过：之前的配置问题已经好了
+    Working,
 }
 
 /// 谁来跑「发」这一步。同一时间最多一批在路上：交出一批（`submit`）以后，
@@ -225,11 +238,35 @@ fn attempt(notifier: &dyn Notifier, alert: &Alert, offline: &mut OfflineChannels
             offline.add(notifier.id());
             Attempt::Deferred
         }
+        Err(NotifyError::Misconfigured { reason }) => {
+            tracing::warn!("{} 配置不对，暂停发送、修好后补发: {reason}", notifier.id());
+            offline.add(notifier.id());
+            Attempt::Paused(reason)
+        }
         Err(e) => Attempt::Failed(e),
     }
 }
 
 impl DeliveryResults {
+    /// 这一批里看得出状况的渠道：因为配置不对暂停了，或者发出去过（以最后一条为准）。
+    /// 只是连不上、被拒的看不出配置好坏，不列
+    #[must_use]
+    pub fn channel_health(&self) -> Vec<(&'static str, ChannelHealth)> {
+        let mut health: Vec<(&'static str, ChannelHealth)> = Vec::new();
+        for outcome in &self.outcomes {
+            let seen = match &outcome.attempt {
+                Attempt::Paused(reason) => ChannelHealth::Misconfigured(reason.clone()),
+                Attempt::Sent => ChannelHealth::Working,
+                Attempt::Failed(_) | Attempt::Deferred => continue,
+            };
+            match health.iter_mut().find(|(id, _)| *id == outcome.notifier) {
+                Some(entry) => entry.1 = seen,
+                None => health.push((outcome.notifier, seen)),
+            }
+        }
+        health
+    }
+
     /// 结果记进发件箱：发出去的标已发，被拒的记一次失败（按节奏重试或放弃），连不上的原样留着。
     /// 系统消息在路上时可能已经被相反的消息顶掉、或者过期了：只改还在待发的，不把作废的又变回待发
     pub fn apply(
@@ -240,7 +277,7 @@ impl DeliveryResults {
         let mut report = FlushReport::default();
         for outcome in self.outcomes {
             match (outcome.target, outcome.attempt) {
-                (_, Attempt::Deferred) => {}
+                (_, Attempt::Deferred | Attempt::Paused(_)) => {}
                 (Target::Review(id), Attempt::Sent) => {
                     store.mark_sent(id)?;
                     report.sent += 1;
@@ -522,6 +559,62 @@ mod tests {
         let due = store.due_system_outbox(NOW).unwrap();
         let attempts: Vec<u32> = due.iter().map(|item| item.attempts).collect();
         assert_eq!(attempts, [0, 0], "都不记次数");
+    }
+
+    /// 配置不对（比如 appsecret 错了）：每条都会失败
+    struct BadConfig;
+    impl Notifier for BadConfig {
+        fn id(&self) -> &'static str {
+            "bad-config"
+        }
+        fn send(&self, _alert: &Alert) -> Result<(), NotifyError> {
+            Err(NotifyError::Misconfigured {
+                reason: "appsecret 不对".into(),
+            })
+        }
+    }
+
+    /// 配置不对的渠道：这一批暂停、不记次数（修好后马上能补发，不会耗光重试），原因交给宿主显示
+    #[test]
+    fn misconfigured_channel_pauses_without_counting() {
+        const NOW: i64 = 1_800_000_000_000;
+        let dispatcher = Dispatcher::new(vec![Box::new(BadConfig)]);
+        let mut store = InMemoryReviewStore::default();
+        let reviews: Vec<Review> = (1..=2)
+            .map(|id| Review {
+                key: format!("dp:{id}"),
+                feedback_id: id,
+                ..review("难吃", 1.0)
+            })
+            .collect();
+        store
+            .ingest(
+                &reviews,
+                &bad_rules(),
+                &dispatcher.ids(),
+                IngestMode::Alert,
+                NOW,
+            )
+            .unwrap();
+        let results = dispatcher.plan(&mut store, NOW).unwrap().run();
+        assert_eq!(
+            results.channel_health(),
+            [(
+                "bad-config",
+                ChannelHealth::Misconfigured("appsecret 不对".into())
+            )]
+        );
+        assert_eq!(
+            results.apply(&mut store, NOW).unwrap(),
+            FlushReport { sent: 0, failed: 0 }
+        );
+        let attempts: Vec<u32> = store
+            .due_outbox(NOW)
+            .unwrap()
+            .iter()
+            .map(|item| item.attempts)
+            .collect();
+        assert_eq!(attempts, [0, 0], "都还在、不记次数，下一轮马上能发");
     }
 
     /// 取出一批不联网、不改发件箱；发出去以后把结果交回来才记

@@ -78,9 +78,9 @@ impl Delivery {
     }
 
     /// 记一次失败：按 [`AfterFailure`] 排下一次或放弃
-    fn failed(&mut self, now_ms: i64) {
+    fn failed(&mut self, now_ms: i64, policy: fn(u32, i64) -> AfterFailure) {
         self.attempts += 1;
-        match AfterFailure::for_attempt(self.attempts, now_ms) {
+        match policy(self.attempts, now_ms) {
             AfterFailure::RetryAt { next_at_ms } => self.next_at_ms = next_at_ms,
             AfterFailure::GiveUp => self.state = OutboxState::GaveUp,
         }
@@ -304,7 +304,9 @@ impl ReviewStore for InMemoryReviewStore {
     /// 失败原因只有 SQLite 版存（给人查库用），这里不留
     fn mark_failed(&mut self, id: i64, now_ms: i64, _error: &str) -> Result<(), StoreError> {
         let mut data = self.data()?;
-        data.outbox_row(id)?.delivery.failed(now_ms);
+        data.outbox_row(id)?
+            .delivery
+            .failed(now_ms, AfterFailure::for_review_attempt);
         Ok(())
     }
 
@@ -363,7 +365,9 @@ impl ReviewStore for InMemoryReviewStore {
     /// 失败原因只有 SQLite 版存（给人查库用），这里不留
     fn mark_system_failed(&mut self, id: i64, now_ms: i64, _error: &str) -> Result<(), StoreError> {
         let mut data = self.data()?;
-        data.system_outbox_row(id)?.delivery.failed(now_ms);
+        data.system_outbox_row(id)?
+            .delivery
+            .failed(now_ms, AfterFailure::for_attempt);
         Ok(())
     }
 
@@ -447,8 +451,8 @@ mod tests {
     }
 
     #[test]
-    fn outbox_retries_then_gives_up() {
-        review_store_contract::outbox_retries_then_gives_up(&mut InMemoryReviewStore::default());
+    fn review_outbox_keeps_retrying() {
+        review_store_contract::review_outbox_keeps_retrying(&mut InMemoryReviewStore::default());
     }
 
     #[test]

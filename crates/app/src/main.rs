@@ -1014,9 +1014,19 @@ fn update_status(
         }
         text.push_str(warning.message());
     }
-    if let Ok(count) = poller.store.gave_up_count()
-        && count > 0
-    {
+    for (id, reason) in poller.channel_problems() {
+        if !text.is_empty() {
+            text.push_str("  ");
+        }
+        let _ = write!(
+            text,
+            "{}推送暂停：{}。修好后会自动补发积压的提醒。",
+            channels::channel_label(id),
+            reason.trim_end_matches('。')
+        );
+    }
+    let count = poller.gave_up_count();
+    if count > 0 {
         if !text.is_empty() {
             text.push_str("  ");
         }

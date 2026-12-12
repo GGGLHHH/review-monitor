@@ -16,11 +16,12 @@ use super::secret_store::SecretStore;
 use super::store_id::StoreId;
 use crate::config::Config;
 use crate::diagnostics;
-use crate::notify::{Alert, AlertKind, DeliveryRunner, Dispatcher, InlineRunner};
+use crate::notify::{Alert, AlertKind, ChannelHealth, DeliveryRunner, Dispatcher, InlineRunner};
 use crate::reviews::{Platform, TimeRange};
 use chrono::{DateTime, Local, TimeZone};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -116,6 +117,10 @@ pub struct Poller {
     delivering: bool,
     /// 要发：上一批还在路上、或者刚入队了系统消息。下一拍就发
     flush_requested: bool,
+    /// 因为配置不对暂停了的渠道和原因：显示在横幅上，这个渠道发出去一条就清掉
+    channel_problems: BTreeMap<&'static str, String>,
+    /// 放弃发送的条数（界面上提示）：推送结果记回发件箱后重算，不用每一拍都查库
+    gave_up: u32,
     credentials: Credentials,
     /// 上次交来新 cookie 的时间（掉线探测据此决定快慢）
     credentials_at: Option<Instant>,
@@ -146,6 +151,7 @@ impl Poller {
         if let Err(e) = store.reclassify(&config.rules()) {
             tracing::warn!("启动时重新标记失败: {}", diagnostics::error_chain(&e));
         }
+        let gave_up = store.gave_up_count().unwrap_or(0);
         let last_ok = state_number(store.as_ref(), "last_success")
             .and_then(|ms| Local.timestamp_millis_opt(ms).single());
         // 读不出来就当没登录过：重新登录即可
@@ -171,6 +177,8 @@ impl Poller {
             runner: Box::new(InlineRunner::default()),
             delivering: false,
             flush_requested: false,
+            channel_problems: BTreeMap::new(),
+            gave_up,
             credentials,
             credentials_at: None,
             status: Status {
@@ -258,6 +266,9 @@ impl Poller {
         }
         self.config = config;
         self.dispatcher = dispatcher;
+        // 关掉的渠道不再提示它的配置问题
+        let ids = self.dispatcher.ids();
+        self.channel_problems.retain(|id, _| ids.contains(id));
         if !reschedule {
             return;
         }
@@ -318,6 +329,19 @@ impl Poller {
     /// 换掉「发」这一步的执行者（启动时调一次）：电脑版放到后台线程上发，界面不卡
     pub fn set_delivery_runner(&mut self, runner: Box<dyn DeliveryRunner>) {
         self.runner = runner;
+    }
+
+    /// 因为配置不对暂停了的渠道：(渠道 id, 原因)
+    pub fn channel_problems(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.channel_problems
+            .iter()
+            .map(|(id, reason)| (*id, reason.as_str()))
+    }
+
+    /// 放弃发送的条数
+    #[must_use]
+    pub fn gave_up_count(&self) -> u32 {
+        self.gave_up
     }
 
     /// 宿主在主循环里定时调：先处理已经回来的回音，再看要不要发下一个请求（到点开新一轮、超时、掉线探测）
@@ -816,9 +840,20 @@ impl Poller {
             return;
         };
         self.delivering = false;
+        for (id, health) in results.channel_health() {
+            match health {
+                ChannelHealth::Misconfigured(reason) => {
+                    self.channel_problems.insert(id, reason);
+                }
+                ChannelHealth::Working => {
+                    self.channel_problems.remove(id);
+                }
+            }
+        }
         if let Err(e) = results.apply(self.store.as_mut(), now_ms) {
             tracing::error!("记推送结果出错: {}", diagnostics::error_chain(&e));
         }
+        self.gave_up = self.store.gave_up_count().unwrap_or(self.gave_up);
     }
 
     /// 系统消息给每个渠道入队，这一拍就发
@@ -1240,6 +1275,60 @@ mod tests {
             .filter(|stored| (5000..5130).contains(&stored.review.feedback_id))
             .count();
         assert_eq!(seen, 130, "一轮拉不完的，后面几轮要补上");
+    }
+
+    /// 配置对不对由测试控制的渠道
+    struct Switchable(Arc<Mutex<bool>>);
+    impl Notifier for Switchable {
+        fn id(&self) -> &'static str {
+            "toast"
+        }
+        fn send(&self, _alert: &Alert) -> Result<(), NotifyError> {
+            if *self.0.lock().unwrap() {
+                Err(NotifyError::Misconfigured {
+                    reason: "appsecret 不对".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// 配置不对：一直提示、不记次数；修好后发出去一条提示就消失，积压的补发
+    #[test]
+    fn misconfigured_channel_is_reported_until_it_works() {
+        let mut harness = Harness::new();
+        harness.run_cycle();
+        let broken = Arc::new(Mutex::new(true));
+        let dispatcher = Dispatcher::new(vec![Box::new(Switchable(broken.clone()))]);
+        let now = harness.now;
+        harness
+            .poller
+            .set_config(Config::default(), dispatcher, now);
+        let fresh = review(Platform::Dianping, 99, 1.0, harness.now_ms - 60_000);
+        harness.source.add_reviews(vec![fresh]);
+        harness.advance(13 * 60);
+        harness.run_cycle();
+        let problems: Vec<(&str, &str)> = harness.poller.channel_problems().collect();
+        assert_eq!(problems, [("toast", "appsecret 不对")]);
+        let attempts: Vec<u32> = harness
+            .store
+            .due_outbox(i64::MAX)
+            .unwrap()
+            .iter()
+            .map(|item| item.attempts)
+            .collect();
+        assert_eq!(attempts, [0], "不记次数");
+        *broken.lock().unwrap() = false;
+        harness.advance(61);
+        assert!(
+            harness.poller.channel_problems().next().is_none(),
+            "修好后发出去一条，提示消失"
+        );
+        assert!(
+            harness.store.due_outbox(i64::MAX).unwrap().is_empty(),
+            "积压的补发了"
+        );
     }
 
     /// 发送交给别的线程、由测试决定什么时候发完的 runner

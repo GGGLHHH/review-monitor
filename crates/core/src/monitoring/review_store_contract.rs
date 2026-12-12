@@ -157,12 +157,12 @@ pub fn baseline_skips_outbox(store: &mut dyn ReviewStore) {
     );
 }
 
-/// 发件失败按 1 / 5 / 15 / 15 分钟重试，第 5 次失败放弃。
+/// 差评提醒发件失败按 1 / 5 / 15 / 15 分钟重试，之后每小时一次，一直不放弃。
 ///
 /// # Panics
 ///
 /// 实现不符合契约时。
-pub fn outbox_retries_then_gives_up(store: &mut dyn ReviewStore) {
+pub fn review_outbox_keeps_retrying(store: &mut dyn ReviewStore) {
     store
         .ingest(
             &[review(Platform::Meituan, 1, 1.0)],
@@ -201,17 +201,23 @@ pub fn outbox_retries_then_gives_up(store: &mut dyn ReviewStore) {
         );
         time = status.next_at_ms;
     }
-    store.mark_failed(id, time, "boom").expect("记失败");
+    for attempts in 5..=7u32 {
+        store.mark_failed(id, time, "boom").expect("记失败");
+        let status = store.outbox_status(id).expect("查状态");
+        assert_eq!(
+            (status.state, status.attempts),
+            (OutboxState::Pending, attempts),
+            "第 {attempts} 次失败后也不放弃"
+        );
+        assert_eq!(status.next_at_ms, time + 60 * 60_000, "之后每小时一次");
+        time = status.next_at_ms;
+    }
     assert_eq!(
-        store.outbox_status(id).expect("查状态").state,
-        OutboxState::GaveUp,
-        "第 5 次失败放弃"
+        store.due_outbox(time).expect("取发件箱").len(),
+        1,
+        "到时间照样取出来再发"
     );
-    assert!(
-        store.due_outbox(i64::MAX).expect("取发件箱").is_empty(),
-        "放弃的不再取"
-    );
-    assert_eq!(store.gave_up_count().expect("计数"), 1, "放弃了一条");
+    assert_eq!(store.gave_up_count().expect("计数"), 0, "差评提醒不放弃");
 }
 
 /// 每个渠道一条发件项，各自标记。
@@ -627,7 +633,11 @@ pub fn gave_up_count_includes_system_outbox(store: &mut dyn ReviewStore) {
             .mark_system_failed(system_item, NOW, "boom")
             .expect("记失败");
     }
-    assert_eq!(store.gave_up_count().expect("计数"), 2, "两边各放弃一条");
+    assert_eq!(
+        store.gave_up_count().expect("计数"),
+        1,
+        "差评提醒不放弃，只有系统消息那条放弃"
+    );
 }
 
 /// 不存在的系统发件项：查状态、记失败、标已发都报 [`StoreError::OutboxItemMissing`]。

@@ -115,7 +115,12 @@ impl SqliteReviewStore {
     ) -> Result<(), StoreError> {
         let attempts = self.outbox_attempts(table, id)? + 1;
         let name = table.name();
-        match AfterFailure::for_attempt(attempts, now_ms) {
+        // 差评提醒一直重试到发出去；系统消息失败几次就放弃
+        let after = match table {
+            OutboxTable::Reviews => AfterFailure::for_review_attempt(attempts, now_ms),
+            OutboxTable::System => AfterFailure::for_attempt(attempts, now_ms),
+        };
+        match after {
             AfterFailure::GiveUp => self.connection.execute(
                 &format!(
                     "UPDATE {name} SET status='gave_up', attempts=?2, last_error=?3 WHERE id=?1"
@@ -580,8 +585,8 @@ mod tests {
     }
 
     #[test]
-    fn outbox_retries_then_gives_up() {
-        review_store_contract::outbox_retries_then_gives_up(
+    fn review_outbox_keeps_retrying() {
+        review_store_contract::review_outbox_keeps_retrying(
             &mut SqliteReviewStore::open_in_memory().unwrap(),
         );
     }

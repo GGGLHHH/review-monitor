@@ -48,6 +48,17 @@ impl ChannelWarning {
     }
 }
 
+/// 渠道 id 给人看的名字（横幅提示用）
+#[must_use]
+pub fn channel_label(id: &str) -> &'static str {
+    match id {
+        "toast" => "Windows 通知",
+        WeComNotifier::ID => "企业微信群",
+        WeChatMpNotifier::ID => "微信公众号",
+        _ => "推送",
+    }
+}
+
 /// 按 `notify.enabled` 造渠道（不认识的 id 记一条警告后忽略），再看 `[notify.wecom]`、`[notify.wechat_mp]` 的开关
 /// 加企业微信、微信公众号。开着却没有凭据（没填过、解不开）就跳过它、在 warnings 里报出来，别的渠道照常
 pub fn build_channels(config: &Config, secrets: &SavedSecrets) -> Channels {
